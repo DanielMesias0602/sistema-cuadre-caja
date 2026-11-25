@@ -68,7 +68,7 @@ export function Indicadores() {
       const [resInd, resMedios, resOps] = await Promise.all([
         api.get('/reportes/indicadores'),
         api.get('/reportes/pagos-por-medio'),
-        api.get('/reportes/operaciones')
+        api.get('/reportes/operaciones', { params: { all: true } })
       ]);
 
       setData(resInd.data?.data || resInd.data || {});

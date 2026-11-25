@@ -1,47 +1,11 @@
 import { CreditCard, Banknote, Smartphone, Landmark } from 'lucide-react';
 import { useMemo } from 'react';
-import { esPagoEfectivo, esPagoVale } from '../../utils/pago';
 
-export function PagosPorMedioSection({ filteredOps }) {
-  const pagosPorMedio = useMemo(() => {
-    const medios = {};
-    const operacionesValidas = filteredOps.filter(
-      (op) => String(op.estado || op.estado_operacion || '').toUpperCase() !== 'ANULADA'
-    );
-    
-    operacionesValidas.forEach(op => {
-      const pagos = Array.isArray(op.pagos) ? op.pagos : [];
-      pagos.forEach(p => {
-        const medioOriginal = String(p.medio_pago || p.nombre_medio || 'Efectivo');
-        const esVale = esPagoVale(p);
-        const medio = esVale ? 'Vale' : medioOriginal;
-        const monto = Number(p.monto || p.importe || 0);
-        const esEfectivo = esPagoEfectivo(p);
-        
-        if (!medios[medio]) {
-          medios[medio] = {
-            medio_pago: medio,
-            total_monto: 0,
-            es_efectivo: esEfectivo,
-            count: 0
-          };
-        }
-        medios[medio].total_monto += monto;
-        medios[medio].count += 1;
-      });
-    });
-    
-    return Object.values(medios);
-  }, [filteredOps]);
-
-  const operacionesValidas = filteredOps.filter(
-    (op) => String(op.estado || op.estado_operacion || '').toUpperCase() !== 'ANULADA'
+export function PagosPorMedioSection({ pagosPorMedio }) {
+  const totalMontoGeneral = useMemo(
+    () => pagosPorMedio.reduce((total, pago) => total + Number(pago.total_monto || 0), 0),
+    [pagosPorMedio]
   );
-  const totalMontoGeneral = operacionesValidas.reduce((acc, op) => {
-    const pagos = Array.isArray(op.pagos) ? op.pagos : [];
-    const sumaPagos = pagos.reduce((sum, p) => sum + Number(p.monto || 0), 0);
-    return acc + sumaPagos;
-  }, 0);
 
   const getMedioIcon = (nombre, esEfectivo) => {
     if (esEfectivo) return Banknote;

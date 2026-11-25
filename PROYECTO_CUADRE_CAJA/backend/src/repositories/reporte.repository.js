@@ -45,6 +45,18 @@ const buildOperationFilters = (filters, startIndex = 1) => {
     index++;
   }
 
+  if (filters.search) {
+    conditions.push(`(
+      c.tipo_comprobante ILIKE $${index}
+      OR c.serie ILIKE $${index}
+      OR c.numero ILIKE $${index}
+      OR CONCAT(c.serie, '-', c.numero) ILIKE $${index}
+      OR CONCAT(u.nombres, ' ', u.apellidos) ILIKE $${index}
+    )`);
+    params.push(`%${filters.search}%`);
+    index++;
+  }
+
   return {
     sql: conditions.length ? `WHERE ${conditions.join('\nAND ')}` : '',
     params
@@ -72,11 +84,26 @@ const buildDateFilters = (filters, alias, startIndex = 1) => {
   };
 };
 
-export const findOperacionesReport = async (filters) => {
+export const findOperacionesReport = async (filters = {}, { paginate = true } = {}) => {
   const filter = buildOperationFilters(filters);
+  const page = Number.isSafeInteger(Number(filters.page)) && Number(filters.page) > 0
+    ? Number(filters.page)
+    : 1;
+  const requestedLimit = Number.isSafeInteger(Number(filters.limit)) && Number(filters.limit) > 0
+    ? Number(filters.limit)
+    : 10;
+  const limit = Math.min(requestedLimit, 100);
+  const offset = (page - 1) * limit;
+  const paginationSql = paginate && filters.all !== true
+    ? `LIMIT $${filter.params.length + 1} OFFSET $${filter.params.length + 2}`
+    : '';
+  const queryParams = paginationSql
+    ? [...filter.params, limit, offset]
+    : filter.params;
 
   const result = await query(
     `SELECT
+       COUNT(*) OVER() AS total_count,
        o.id_operacion,
        o.fecha::text AS fecha,
        o.id_cierre,
@@ -190,15 +217,16 @@ export const findOperacionesReport = async (filters) => {
        o.monto,
        o.estado,
        a.id_anulacion
-     ORDER BY o.fecha DESC, o.id_operacion DESC`,
-    filter.params
+     ORDER BY o.fecha DESC, o.id_operacion DESC
+     ${paginationSql}`,
+    queryParams
   );
 
   return result.rows;
 };
 
 export const findPagosPorMedioReport = async (filters) => {
-  const filter = buildDateFilters(filters, 'o');
+  const filter = buildOperationFilters(filters);
   
   // Agregamos la condición para excluir pagos anulados
   const whereCondition = filter.sql
@@ -231,6 +259,12 @@ export const findPagosPorMedioReport = async (filters) => {
      FROM pago p
      INNER JOIN operacion o
        ON o.id_operacion = p.id_operacion
+     INNER JOIN comprobante c
+       ON c.id_comprobante = o.id_comprobante
+     INNER JOIN usuario u
+       ON u.id_usuario = o.id_usuario
+     LEFT JOIN cierre_caja cc
+       ON cc.id_cierre = o.id_cierre
      INNER JOIN medio_pago mp
        ON mp.id_medio_pago = p.id_medio_pago
      ${whereCondition}
@@ -520,7 +554,7 @@ export const findConciliacionReport = async (filters) => {
     dateFilter.params
   );
 
-  const operaciones = await findOperacionesReport(filters);
+  const operaciones = await findOperacionesReport(filters, { paginate: false });
   const salidas = await findSalidasReport(filters);
 
   return {
@@ -629,10 +663,60 @@ export const findDashboardReport = async (filters) => {
     params
   );
 
+  const summaryFilter = buildOperationFilters(filters);
+  const summary = await query(
+    `SELECT
+       COUNT(DISTINCT o.id_operacion)::INTEGER AS total_ops,
+       COUNT(DISTINCT o.id_operacion) FILTER (
+         WHERE UPPER(o.estado) IN ('PAGADA', 'VERIFICADA', 'COMPLETADO')
+       )::INTEGER AS ops_pagadas,
+       COUNT(DISTINCT o.id_operacion) FILTER (
+         WHERE UPPER(o.estado) = 'PENDIENTE'
+       )::INTEGER AS ops_pendientes,
+       COALESCE(SUM(CASE
+         WHEN o.estado != 'ANULADA' THEN p.monto
+         ELSE 0
+       END), 0) AS monto_total,
+       COALESCE(SUM(CASE
+         WHEN o.estado != 'ANULADA'
+           AND (mp.es_efectivo IS TRUE OR LOWER(TRIM(mp.nombre)) = 'efectivo')
+           THEN p.monto
+         ELSE 0
+       END), 0) AS efectivo_esperado,
+       COUNT(DISTINCT o.id_operacion) FILTER (
+         WHERE EXISTS (
+           SELECT 1
+           FROM pago p2
+           INNER JOIN medio_pago mp2 ON mp2.id_medio_pago = p2.id_medio_pago
+           WHERE p2.id_operacion = o.id_operacion
+             AND (
+               mp2.es_efectivo = FALSE
+               OR LOWER(TRIM(mp2.nombre)) IN ('vale', 'deposito', 'depósito')
+             )
+             AND COALESCE(p2.estado, '') NOT IN ('ANULADO', 'ANULADA')
+         )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM evidencia e2
+           WHERE e2.id_operacion = o.id_operacion
+             AND e2.tipo_evidencia = 'EMPRESA'
+         )
+       )::INTEGER AS req_verificacion
+     FROM operacion o
+     INNER JOIN comprobante c ON c.id_comprobante = o.id_comprobante
+     INNER JOIN usuario u ON u.id_usuario = o.id_usuario
+     LEFT JOIN cierre_caja cc ON cc.id_cierre = o.id_cierre
+     LEFT JOIN pago p ON p.id_operacion = o.id_operacion
+     LEFT JOIN medio_pago mp ON mp.id_medio_pago = p.id_medio_pago
+     ${summaryFilter.sql}`,
+    summaryFilter.params
+  );
+
   return {
     resumen: resumen.rows[0],
     operaciones: operaciones.rows[0],
     pagos: pagos.rows[0],
+    summary: summary.rows[0],
     indicadores_tiempo_cierre: {
       disponible: false,
       motivo:

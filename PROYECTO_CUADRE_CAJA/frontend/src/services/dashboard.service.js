@@ -24,6 +24,7 @@ export const dashboardService = {
       resumen,
       operaciones,
       pagos: data?.pagos || {},
+      summary: data?.summary || {},
       indicadores: data?.indicadores_tiempo_cierre || {},
       // KPIs normalizados para el frontend
       kpis: {
@@ -54,6 +55,10 @@ export const dashboardService = {
       },
       params: filters,
     });
-    return response.data?.data || [];
+    const operaciones = response.data?.data || response.data || [];
+    return {
+      operaciones,
+      totalCount: Number(operaciones[0]?.total_count ?? 0),
+    };
   },
 };

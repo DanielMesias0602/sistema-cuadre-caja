@@ -13,7 +13,12 @@ export function Dashboard() {
   const { user } = useAuth();
   const {
     metrics,
+    pagosPorMedio,
     operacionesFiltradas,
+    totalOperaciones,
+    page,
+    setPage,
+    pageSize,
     loading,
     error,
     filters,
@@ -72,7 +77,7 @@ export function Dashboard() {
           ))}
         </div>
       ) : (
-        <SummaryGrid filteredOps={operacionesFiltradas} />
+        <SummaryGrid summary={metrics?.summary} />
       )}
 
       {/* Advanced Filter Panel */}
@@ -94,13 +99,17 @@ export function Dashboard() {
           <div className={`space-y-6 ${drawerAbierto ? 'xl:col-span-8' : 'xl:col-span-1'}`}>
             <OperacionesRecientesTable
               operaciones={operacionesFiltradas}
+              totalCount={totalOperaciones}
+              currentPage={page}
+              pageSize={pageSize}
+              onPageChange={setPage}
               selectedOpId={operacionSeleccionada?.id_operacion}
               onSelectOp={(op) => {
                 setSelectedOp(op);
                 setDrawerAbierto(true);
               }}
             />
-            <PagosPorMedioSection filteredOps={operacionesFiltradas} />
+            <PagosPorMedioSection pagosPorMedio={pagosPorMedio} />
           </div>
 
           {/* Detail Drawer Column */}

@@ -1,49 +1,19 @@
 import { FileText, Clock, Wallet, AlertTriangle, Calendar, Layers, ShieldAlert, ShieldCheck, CheckCircle2 } from 'lucide-react';
-import { useMemo } from 'react';
 
-export function SummaryGrid({ filteredOps }) {
+export function SummaryGrid({ summary = {} }) {
   const formatCurrency = (val) => {
     const num = Number(val || 0);
     return `S/ ${num.toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   };
 
-  const kpis = useMemo(() => {
-    const totalOps = filteredOps.length;
-    const operacionesValidas = filteredOps.filter(
-      (op) => String(op.estado_operacion || op.estado || '').toUpperCase() !== 'ANULADA'
-    );
-
-    const opsPagadas = filteredOps.filter(op => {
-      const e = String(op.estado_operacion || op.estado || '').toUpperCase();
-      return e === 'PAGADA' || e === 'VERIFICADA' || e === 'COMPLETADO';
-    }).length;
-
-    const opsPendientes = filteredOps.filter(op => {
-      const e = String(op.estado_operacion || op.estado || '').toUpperCase();
-      return e === 'PENDIENTE';
-    }).length;
-
-    const efectivoEsperado = operacionesValidas.reduce((acc, op) => {
-      const pagos = Array.isArray(op.pagos) ? op.pagos : [];
-      const efectivo = pagos.reduce((sum, p) => {
-        if (p.es_efectivo === true || (p.medio_pago || '').toLowerCase().includes('efectivo')) {
-          return sum + Number(p.monto || 0);
-        }
-        return sum;
-      }, 0);
-      return acc + efectivo;
-    }, 0);
-
-    const reqVerificacion = filteredOps.filter(op => op.requiere_verificacion === true).length;
-
-    const montoTotal = operacionesValidas.reduce((acc, op) => {
-      const pagos = Array.isArray(op.pagos) ? op.pagos : [];
-      const sumaPagos = pagos.reduce((sum, p) => sum + Number(p.monto || 0), 0);
-      return acc + sumaPagos;
-    }, 0);
-
-    return { totalOps, opsPagadas, opsPendientes, efectivoEsperado, reqVerificacion, montoTotal };
-  }, [filteredOps]);
+  const kpis = {
+    totalOps: Number(summary.total_ops || 0),
+    opsPagadas: Number(summary.ops_pagadas || 0),
+    opsPendientes: Number(summary.ops_pendientes || 0),
+    efectivoEsperado: Number(summary.efectivo_esperado || 0),
+    reqVerificacion: Number(summary.req_verificacion || 0),
+    montoTotal: Number(summary.monto_total || 0),
+  };
 
   const sinOpsPendientes = kpis.opsPendientes === 0;
   const pendStyles = sinOpsPendientes

@@ -302,6 +302,9 @@ export const modifyPago = async (idPago, data) => {
   const {
     id_medio_pago,
     monto,
+    monto_efectivo,
+    monto_virtual,
+    id_medio_virtual,
     referencia_bancaria,
     observacion,
     estado
@@ -379,7 +382,7 @@ export const modifyPago = async (idPago, data) => {
       ? Number(id_medio_pago)
       : Number(pagoActual.id_medio_pago);
     const medioPagoResult = await client.query(
-      `SELECT CASE
+      `SELECT id_medio_pago, nombre, CASE
          WHEN LOWER(TRIM(nombre)) IN ('vale', 'deposito', 'depósito') THEN FALSE
          ELSE es_efectivo
        END AS es_efectivo
@@ -392,11 +395,58 @@ export const modifyPago = async (idPago, data) => {
       error.statusCode = 400;
       throw error;
     }
+    const medioPagoSolicitado = medioPagoResult.rows[0];
+    const esVale = String(medioPagoSolicitado.nombre || '').trim().toLowerCase() === 'vale';
+    let medioPagoFinal = medioPagoSolicitado;
+    let nuevoMontoPago = monto !== undefined ? Number(monto) : Number(pagoActual.monto);
+    let efectivoVale = null;
+    let medioEfectivoVale = null;
+
+    if (esVale) {
+      efectivoVale = Number(monto_efectivo);
+      const virtualVale = Number(monto_virtual);
+      if (
+        !Number.isFinite(efectivoVale) ||
+        efectivoVale < 0 ||
+        !Number.isFinite(virtualVale) ||
+        virtualVale <= 0 ||
+        !Number.isInteger(Number(id_medio_virtual)) ||
+        Number(id_medio_virtual) <= 0
+      ) {
+        const error = new Error(
+          'El Vale requiere montos efectivo y virtual mayores que cero y un medio virtual válido'
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const medioVirtualResult = await client.query(
+        `SELECT id_medio_pago, nombre,
+           CASE
+             WHEN LOWER(TRIM(nombre)) IN ('vale', 'deposito', 'depósito') THEN FALSE
+             ELSE es_efectivo
+           END AS es_efectivo
+         FROM medio_pago
+         WHERE id_medio_pago = $1 AND estado = TRUE`,
+        [id_medio_virtual]
+      );
+      medioPagoFinal = medioVirtualResult.rows[0];
+      if (
+        !medioPagoFinal ||
+        medioPagoFinal.es_efectivo ||
+        String(medioPagoFinal.nombre || '').trim().toLowerCase() === 'vale'
+      ) {
+        const error = new Error('El medio virtual seleccionado no es válido');
+        error.statusCode = 400;
+        throw error;
+      }
+      nuevoMontoPago = virtualVale;
+    }
 
     const referenciaSolicitada = referencia_bancaria !== undefined
       ? (referencia_bancaria == null ? null : String(referencia_bancaria).trim() || null)
       : pagoActual.referencia_bancaria;
-    const nuevaReferencia = medioPagoResult.rows[0].es_efectivo
+    const nuevaReferencia = medioPagoFinal.es_efectivo
       ? null
       : referenciaSolicitada;
     const referenciaCambio = (pagoActual.referencia_bancaria || null) !== nuevaReferencia;
@@ -447,22 +497,67 @@ export const modifyPago = async (idPago, data) => {
       [operacion.id_operacion, idPago]
     );
 
-    const totalOtrosPagos = otrosPagosResult.rows
+    const totalOtrosPagosCentimos = otrosPagosResult.rows
       .filter((p) => p.estado !== 'ANULADO')
-      .reduce((acc, p) => acc + Number(p.monto), 0);
+      .reduce((acc, p) => acc + Math.round(Number(p.monto) * 100), 0);
 
-    const nuevoMontoPago = monto !== undefined ? Number(monto) : Number(pagoActual.monto);
     const nuevoEstadoPago = estado !== undefined
       ? estado
-      : referenciaCambio && !medioPagoResult.rows[0].es_efectivo
+      : referenciaCambio && !medioPagoFinal.es_efectivo
         ? 'REGISTRADO'
         : pagoActual.estado;
 
-    const montoEfectivoPago = (nuevoEstadoPago !== 'ANULADO') ? nuevoMontoPago : 0;
-    const nuevoTotalPagado = totalOtrosPagos + montoEfectivoPago;
-    const montoOperacion = Number(operacion.monto);
+    let pagoEfectivoValeExistente = null;
+    if (esVale && nuevoEstadoPago !== 'ANULADO') {
+      const efectivoExistenteResult = await client.query(
+        `SELECT p.id_pago, p.monto, p.estado
+         FROM pago p
+         INNER JOIN medio_pago mp ON mp.id_medio_pago = p.id_medio_pago
+         WHERE p.id_operacion = $1
+           AND p.id_pago != $2
+           AND (mp.es_efectivo IS TRUE OR LOWER(TRIM(mp.nombre)) = 'efectivo')
+           AND COALESCE(p.estado, '') NOT IN ('ANULADO', 'ANULADA')
+         ORDER BY p.id_pago
+         LIMIT 1`,
+        [operacion.id_operacion, idPago]
+      );
+      pagoEfectivoValeExistente = efectivoExistenteResult.rows[0] || null;
 
-    if (nuevoTotalPagado > montoOperacion) {
+      if (!pagoEfectivoValeExistente) {
+        if (efectivoVale <= 0) {
+          const error = new Error('El monto en efectivo del Vale debe ser mayor que cero');
+          error.statusCode = 400;
+          throw error;
+        }
+        const medioEfectivoResult = await client.query(
+          `SELECT id_medio_pago
+           FROM medio_pago
+           WHERE estado = TRUE AND LOWER(TRIM(nombre)) = 'efectivo'
+           LIMIT 1`
+        );
+        medioEfectivoVale = medioEfectivoResult.rows[0];
+        if (!medioEfectivoVale) {
+          const error = new Error('Se requiere un medio de pago activo "Efectivo" para el Vale');
+          error.statusCode = 409;
+          throw error;
+        }
+      }
+    }
+
+    const montoPagoCentimos = nuevoEstadoPago !== 'ANULADO'
+      ? Math.round(nuevoMontoPago * 100)
+      : 0;
+    const montoEfectivoValeCentimos = esVale &&
+      nuevoEstadoPago !== 'ANULADO' &&
+      !pagoEfectivoValeExistente
+      ? Math.round(efectivoVale * 100)
+      : 0;
+    const nuevoTotalPagadoCentimos = totalOtrosPagosCentimos
+      + montoPagoCentimos
+      + montoEfectivoValeCentimos;
+    const montoOperacionCentimos = Math.round(Number(operacion.monto) * 100);
+
+    if (nuevoTotalPagadoCentimos > montoOperacionCentimos) {
       const error = new Error('El total de pagos recalculado no puede superar el monto de la operación');
       error.statusCode = 400;
       throw error;
@@ -472,16 +567,31 @@ export const modifyPago = async (idPago, data) => {
     const pagoActualizado = await updatePago(
       idPago,
       {
-        id_medio_pago: nuevoIdMedioPago,
-        monto: monto !== undefined ? nuevoMontoPago : undefined,
+        id_medio_pago: esVale ? medioPagoFinal.id_medio_pago : nuevoIdMedioPago,
+        monto: monto !== undefined || esVale ? nuevoMontoPago : undefined,
         referencia_bancaria: nuevaReferencia,
-        observacion,
+        observacion: esVale
+          ? construirObservacionesVale(observacion ?? pagoActual.observacion).observacionVirtual
+          : observacion,
         estado: nuevoEstadoPago
       },
       client
     );
 
-    if (referenciaCambio && !medioPagoResult.rows[0].es_efectivo) {
+    let pagoEfectivoVale = null;
+    if (esVale && nuevoEstadoPago !== 'ANULADO' && !pagoEfectivoValeExistente) {
+      const observacionVale = construirObservacionesVale(observacion ?? pagoActual.observacion);
+      pagoEfectivoVale = await createPago({
+        id_operacion: operacion.id_operacion,
+        id_medio_pago: medioEfectivoVale.id_medio_pago,
+        monto: efectivoVale,
+        referencia_bancaria: null,
+        observacion: observacionVale.observacionEfectivo,
+        estado: 'VERIFICADO'
+      }, client);
+    }
+
+    if (referenciaCambio && !medioPagoFinal.es_efectivo) {
       await client.query(
         `UPDATE verificacion_pago
          SET estado_verificacion = 'PENDIENTE',
@@ -493,7 +603,7 @@ export const modifyPago = async (idPago, data) => {
 
     // 5. Update operation status if needed
     let nuevoEstadoOperacion = operacion.estado;
-    if (nuevoTotalPagado >= montoOperacion) {
+    if (nuevoTotalPagadoCentimos === montoOperacionCentimos) {
       nuevoEstadoOperacion = 'PAGADA';
     } else {
       nuevoEstadoOperacion = 'PENDIENTE';
@@ -509,11 +619,14 @@ export const modifyPago = async (idPago, data) => {
       );
     }
 
-    return pagoActualizado;
+    return { pagoActualizado, pagoEfectivoVale };
   });
 
-  emitirEvento('pago_actualizado', { id: resultado.id_pago });
-  return resultado;
+  emitirEvento('pago_actualizado', {
+    id: resultado.pagoActualizado.id_pago,
+    ids: [resultado.pagoActualizado.id_pago, resultado.pagoEfectivoVale?.id_pago].filter(Boolean)
+  });
+  return resultado.pagoActualizado;
 };
 
 export const getPagoById = async (idPago) => {

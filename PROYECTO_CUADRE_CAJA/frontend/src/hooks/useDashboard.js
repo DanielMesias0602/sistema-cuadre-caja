@@ -1,11 +1,15 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { dashboardService } from '../services/dashboard.service';
 import { useDatosActualizados } from './useSocket';
+
+const OPERACIONES_POR_PAGINA = 10;
 
 export function useDashboard() {
   const [metrics, setMetrics] = useState(null);
   const [pagosPorMedio, setPagosPorMedio] = useState([]);
   const [operacionesRecientes, setOperacionesRecientes] = useState([]);
+  const [totalOperaciones, setTotalOperaciones] = useState(0);
+  const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -48,16 +52,30 @@ export function useDashboard() {
       const activeFilters = {};
       if (filters.fecha_desde) activeFilters.fecha_desde = filters.fecha_desde;
       if (filters.fecha_hasta) activeFilters.fecha_hasta = filters.fecha_hasta;
+      const activeOperationFilters = {
+        ...activeFilters,
+        page,
+        limit: OPERACIONES_POR_PAGINA,
+      };
+      if (filters.search) activeOperationFilters.search = filters.search.trim();
+      if (filters.turno) activeOperationFilters.turno = filters.turno;
+      if (filters.estado) activeOperationFilters.estado = filters.estado;
 
       const [dashData, pagosData, opsData] = await Promise.all([
-        dashboardService.getDashboardData(activeFilters),
-        dashboardService.getPagosPorMedio(activeFilters),
-        dashboardService.getOperacionesRecientes(activeFilters),
+        dashboardService.getDashboardData(activeOperationFilters),
+        dashboardService.getPagosPorMedio(activeOperationFilters),
+        dashboardService.getOperacionesRecientes(activeOperationFilters),
       ]);
+
+      if (page > 1 && opsData.operaciones.length === 0) {
+        setPage(1);
+        return;
+      }
 
       setMetrics(dashData);
       setPagosPorMedio(pagosData || []);
-      setOperacionesRecientes(opsData || []);
+      setOperacionesRecientes(opsData.operaciones || []);
+      setTotalOperaciones(opsData.totalCount || 0);
       setError(null);
     } catch (err) {
       setError(
@@ -66,7 +84,7 @@ export function useDashboard() {
     } finally {
       setLoading(false);
     }
-  }, [filters]);
+  }, [filters, page]);
 
   useEffect(() => {
     void Promise.resolve().then(fetchDashboardData);
@@ -77,6 +95,7 @@ export function useDashboard() {
   const updateFilters = (newFilters) => {
     setLoading(true);
     setError(null);
+    setPage(1);
     setFilters((prev) => ({ ...prev, ...newFilters }));
   };
 
@@ -86,32 +105,15 @@ export function useDashboard() {
     return fetchDashboardData();
   }, [fetchDashboardData]);
 
-  const operacionesFiltradas = useMemo(() => operacionesRecientes.filter((op) => {
-    if (filters.search) {
-      const q = filters.search.toLowerCase();
-      const matchComp = `${op.tipo_comprobante || ''} ${op.serie || ''}-${op.numero || ''}`.toLowerCase();
-      const matchUser = (op.usuario || '').toLowerCase();
-      if (!matchComp.includes(q) && !matchUser.includes(q)) return false;
-    }
-
-    if (filters.turno) {
-      const turnoOperacion = String(op.turno || '').trim().toLocaleUpperCase();
-      if (turnoOperacion !== filters.turno.trim().toLocaleUpperCase()) return false;
-    }
-
-    if (filters.estado) {
-      const estadoOperacion = String(op.estado_operacion || op.estado || '').trim().toUpperCase();
-      if (estadoOperacion !== filters.estado.trim().toUpperCase()) return false;
-    }
-
-    return true;
-  }), [operacionesRecientes, filters.search, filters.turno, filters.estado]);
-
   return {
     metrics,
     pagosPorMedio,
     operacionesRecientes,
-    operacionesFiltradas,
+    operacionesFiltradas: operacionesRecientes,
+    totalOperaciones,
+    page,
+    setPage,
+    pageSize: OPERACIONES_POR_PAGINA,
     loading,
     error,
     filters,
