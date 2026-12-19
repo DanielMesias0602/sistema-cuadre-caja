@@ -23,12 +23,11 @@ Solución privada desarrollada a medida para una empresa, orientada al control o
 
 ## Stack técnico
 
-- React 19 y Vite.
-- Node.js 22 y Express 5.
-- PostgreSQL mediante el cliente `pg`.
-- Python 3.11, Flask, Gunicorn, PaddleOCR, FastAPI y RapidOCR con ONNX Runtime.
-- Docker y Docker Compose.
-- Integración OCI para almacenamiento de evidencias.
+- **Frontend:** React, Vite, React Router, Axios, Socket.IO Client, Recharts y Tailwind CSS.
+- **Backend:** Node.js, Express, Socket.IO, PostgreSQL mediante `pg` y SDK de OCI.
+- **OCR y documentos:** Python, Flask, Gunicorn, PaddleOCR, PaddlePaddle, FastAPI, Uvicorn, RapidOCR con ONNX Runtime, OpenCV y PDFium.
+- **Contenedores y entrega:** Docker, Docker Compose y Nginx.
+- **Almacenamiento:** OCI para evidencias.
 
 ## Confidencialidad y gobernanza
 
