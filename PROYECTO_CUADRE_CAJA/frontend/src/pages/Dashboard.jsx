@@ -13,7 +13,12 @@ export function Dashboard() {
   const { user } = useAuth();
   const {
     metrics,
+    pagosPorMedio,
     operacionesFiltradas,
+    totalOperaciones,
+    page,
+    setPage,
+    pageSize,
     loading,
     error,
     filters,
@@ -54,7 +59,7 @@ export function Dashboard() {
           <button
             type="button"
             onClick={refetch}
-            className="px-3.5 py-1.5 bg-red-100 dark:bg-rose-900/50 hover:bg-red-200 dark:hover:bg-rose-900 text-red-800 dark:text-rose-200 rounded-xl text-xs font-bold transition cursor-pointer"
+            className="inline-flex min-h-11 items-center justify-center rounded-xl bg-red-100 px-3.5 py-1.5 text-xs font-bold text-red-800 transition hover:bg-red-200 dark:bg-rose-900/50 dark:text-rose-200 dark:hover:bg-rose-900"
           >
             Reintentar
           </button>
@@ -72,7 +77,7 @@ export function Dashboard() {
           ))}
         </div>
       ) : (
-        <SummaryGrid filteredOps={operacionesFiltradas} />
+        <SummaryGrid summary={metrics?.summary} />
       )}
 
       {/* Advanced Filter Panel */}
@@ -94,13 +99,17 @@ export function Dashboard() {
           <div className={`space-y-6 ${drawerAbierto ? 'xl:col-span-8' : 'xl:col-span-1'}`}>
             <OperacionesRecientesTable
               operaciones={operacionesFiltradas}
+              totalCount={totalOperaciones}
+              currentPage={page}
+              pageSize={pageSize}
+              onPageChange={setPage}
               selectedOpId={operacionSeleccionada?.id_operacion}
               onSelectOp={(op) => {
                 setSelectedOp(op);
                 setDrawerAbierto(true);
               }}
             />
-            <PagosPorMedioSection filteredOps={operacionesFiltradas} />
+            <PagosPorMedioSection pagosPorMedio={pagosPorMedio} />
           </div>
 
           {/* Detail Drawer Column */}

@@ -1,44 +1,11 @@
 import { CreditCard, Banknote, Smartphone, Landmark } from 'lucide-react';
 import { useMemo } from 'react';
 
-export function PagosPorMedioSection({ filteredOps }) {
-  const pagosPorMedio = useMemo(() => {
-    const medios = {};
-    const operacionesValidas = filteredOps.filter(
-      (op) => String(op.estado || op.estado_operacion || '').toUpperCase() !== 'ANULADA'
-    );
-    
-    operacionesValidas.forEach(op => {
-      const pagos = Array.isArray(op.pagos) ? op.pagos : [];
-      pagos.forEach(p => {
-        const medio = p.medio_pago || p.nombre_medio || 'Efectivo';
-        const monto = Number(p.monto || p.importe || 0);
-        const esEfectivo = (medio || '').toLowerCase().includes('efectivo');
-        
-        if (!medios[medio]) {
-          medios[medio] = {
-            medio_pago: medio,
-            total_monto: 0,
-            es_efectivo: esEfectivo,
-            count: 0
-          };
-        }
-        medios[medio].total_monto += monto;
-        medios[medio].count += 1;
-      });
-    });
-    
-    return Object.values(medios);
-  }, [filteredOps]);
-
-  const operacionesValidas = filteredOps.filter(
-    (op) => String(op.estado || op.estado_operacion || '').toUpperCase() !== 'ANULADA'
+export function PagosPorMedioSection({ pagosPorMedio }) {
+  const totalMontoGeneral = useMemo(
+    () => pagosPorMedio.reduce((total, pago) => total + Number(pago.total_monto || 0), 0),
+    [pagosPorMedio]
   );
-  const totalMontoGeneral = operacionesValidas.reduce((acc, op) => {
-    const pagos = Array.isArray(op.pagos) ? op.pagos : [];
-    const sumaPagos = pagos.reduce((sum, p) => sum + Number(p.monto || 0), 0);
-    return acc + sumaPagos;
-  }, 0);
 
   const getMedioIcon = (nombre, esEfectivo) => {
     if (esEfectivo) return Banknote;
@@ -82,9 +49,14 @@ export function PagosPorMedioSection({ filteredOps }) {
             const Icon = getMedioIcon(item.medio_pago, item.es_efectivo);
             const monto = Number(item.total_monto || 0);
             const porcentaje = totalMontoGeneral > 0 ? ((monto / totalMontoGeneral) * 100).toFixed(1) : 0;
+            const esVale = String(item.medio_pago || '').trim().toLowerCase() === 'vale';
             
-            const barColor = item.es_efectivo ? 'bg-emerald-500 dark:bg-emerald-400' : 'bg-brand-orange dark:bg-orange-500';
-            const iconBg = item.es_efectivo
+            const barColor = esVale
+              ? 'bg-violet-500 dark:bg-violet-400'
+              : item.es_efectivo ? 'bg-emerald-500 dark:bg-emerald-400' : 'bg-brand-orange dark:bg-orange-500';
+            const iconBg = esVale
+              ? 'bg-violet-50 dark:bg-violet-950/40 text-violet-600 dark:text-violet-400'
+              : item.es_efectivo
               ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400'
               : 'bg-orange-50 dark:bg-orange-950/40 text-brand-orange dark:text-orange-400';
 

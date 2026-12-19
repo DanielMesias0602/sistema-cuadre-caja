@@ -43,17 +43,42 @@ const construirFiltros = (queryParams = {}) => {
       throw error;
     }
   }
+  const validarPaginacion = (valor, nombre, valorPredeterminado, maximo = Number.MAX_SAFE_INTEGER) => {
+    if (valor === undefined || valor === null || valor === '') return valorPredeterminado;
+    const numero = Number(valor);
+    if (!Number.isSafeInteger(numero) || numero <= 0 || numero > maximo) {
+      const error = new Error(`${nombre} debe ser un entero positivo${Number.isFinite(maximo) ? ` no mayor que ${maximo}` : ''}`);
+      error.statusCode = 400;
+      throw error;
+    }
+    return numero;
+  };
+  const page = validarPaginacion(queryParams.page, 'page', 1);
+  const limit = validarPaginacion(queryParams.limit, 'limit', 10, 100);
+  if ((page - 1) * limit > Number.MAX_SAFE_INTEGER) {
+    const error = new Error('page y limit exceden el rango de paginación permitido');
+    error.statusCode = 400;
+    throw error;
+  }
+
   return {
     fecha_desde,
     fecha_hasta,
     turno: queryParams.turno?.trim() || null,
     estado: queryParams.estado?.trim() || null,
     id_medio_pago,
-    comprobante: queryParams.comprobante?.trim() || null
+    comprobante: queryParams.comprobante?.trim() || null,
+    search: queryParams.search?.trim() || null,
+    page,
+    limit,
+    all: queryParams.all === true || queryParams.all === 'true'
   };
 };
 
-export const obtenerReporteOperaciones = async (queryParams) => findOperacionesReport(construirFiltros(queryParams));
+export const obtenerReporteOperaciones = async (queryParams) => {
+  const filters = construirFiltros(queryParams);
+  return findOperacionesReport(filters, { paginate: !filters.all });
+};
 export const obtenerReportePagosPorMedio = async (queryParams) => findPagosPorMedioReport(construirFiltros(queryParams));
 export const obtenerReporteCierres = async (queryParams) => findCierresReport(construirFiltros(queryParams));
 export const obtenerReporteDiferencias = async (queryParams) => findDiferenciasReport(construirFiltros(queryParams));

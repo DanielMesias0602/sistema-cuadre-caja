@@ -1,12 +1,17 @@
 ﻿import { withTransaction } from '../repositories/base.repository.js';
 import { emitirEvento } from './socket.service.js';
+import { construirObservacionesVale } from '../utils/vale.js';
 import {
   createOperacion,
+  updateOperacionMonto,
   findOperacionById,
   findAllOperaciones
 } from '../repositories/operacion.repository.js';
-import { createComprobante } from '../repositories/comprobante.repository.js';
-import { createPago } from '../repositories/pago.repository.js';
+import {
+  createComprobante,
+  updateComprobanteMonto
+} from '../repositories/comprobante.repository.js';
+import { createPago, updatePago } from '../repositories/pago.repository.js';
 import { createEvidencia } from '../repositories/evidencia.repository.js';
 import { createVerificacionPago } from '../repositories/verificacionPago.repository.js';
 import { createCierreCaja } from '../repositories/cierreCaja.repository.js';
@@ -164,15 +169,37 @@ export const crearEvidenciasOperacion = async ({
       throw error;
     }
 
-    const { index_pago: indexPagoPayload, ...datosEvidencia } = evidencia;
-    let indexPago = null;
-    if (indexPagoPayload !== undefined && indexPagoPayload !== null && indexPagoPayload !== '') {
-      indexPago = Number(indexPagoPayload);
-      if (!Number.isSafeInteger(indexPago) || indexPago < 0 || indexPago >= cantidadPagos) {
-        const error = new Error('Índice de pago asociado a evidencia no válido');
-        error.statusCode = 400;
-        throw error;
-      }
+    const {
+      index_pago: indexPagoPayload,
+      index_pagos: indicesPagoPayload,
+      ...datosEvidencia
+    } = evidencia;
+    const indicesPago = indicesPagoPayload !== undefined
+      ? indicesPagoPayload
+      : indexPagoPayload !== undefined && indexPagoPayload !== null && indexPagoPayload !== ''
+        ? [indexPagoPayload]
+        : [];
+    if (!Array.isArray(indicesPago)) {
+      const error = new Error('Los índices de pago asociados a evidencia no son válidos');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    if (indicesPago.some(
+      (indexPago) => indexPago === null || indexPago === undefined || indexPago === ''
+    )) {
+      const error = new Error('Índice de pago asociado a evidencia no válido');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const indicesPagoNormalizados = [...new Set(indicesPago.map(Number))];
+    if (indicesPagoNormalizados.some(
+      (indexPago) => !Number.isSafeInteger(indexPago) || indexPago < 0 || indexPago >= cantidadPagos
+    )) {
+      const error = new Error('Índice de pago asociado a evidencia no válido');
+      error.statusCode = 400;
+      throw error;
     }
 
     const evidenciaCreada = await createEvidencia({
@@ -187,17 +214,19 @@ export const crearEvidenciasOperacion = async ({
     }, client);
     createdEvidencias.push(evidenciaCreada);
 
-    if (indexPago !== null) {
+    if (indicesPagoNormalizados.length > 0) {
       const tipo = String(datosEvidencia.tipo_evidencia || '').toUpperCase();
-      const evidenciasDelPago = evidenciasPorPago.get(indexPago) || {};
-      if ((tipo === 'CLIENTE' || tipo === 'EMPRESA') && evidenciasDelPago[tipo]) {
-        const error = new Error(`Solo se permite una evidencia ${tipo.toLowerCase()} por pago`);
-        error.statusCode = 400;
-        throw error;
-      }
       if (tipo === 'CLIENTE' || tipo === 'EMPRESA') {
-        evidenciasDelPago[tipo] = evidenciaCreada.id_evidencia;
-        evidenciasPorPago.set(indexPago, evidenciasDelPago);
+        for (const indexPago of indicesPagoNormalizados) {
+          const evidenciasDelPago = evidenciasPorPago.get(indexPago) || {};
+          if (evidenciasDelPago[tipo]) {
+            const error = new Error(`Solo se permite una evidencia ${tipo.toLowerCase()} por pago`);
+            error.statusCode = 400;
+            throw error;
+          }
+          evidenciasDelPago[tipo] = evidenciaCreada.id_evidencia;
+          evidenciasPorPago.set(indexPago, evidenciasDelPago);
+        }
       }
     }
   }
@@ -307,6 +336,231 @@ export const getOperaciones = async () => {
   return operacionesConLinks;
 };
 
+export const actualizarRegistroOperacion = async (idOperacion, data, idUsuario) => {
+  const id = Number(idOperacion);
+  const idPago = Number(data?.id_pago);
+  const idMedioPago = Number(data?.id_medio_pago);
+  const montoComprobante = Number(data?.monto_comprobante);
+  const montoPago = Number(data?.monto_pago);
+  const referenciaEnviada = Object.prototype.hasOwnProperty.call(data || {}, 'referencia_bancaria');
+  const observacionEnviada = Object.prototype.hasOwnProperty.call(data || {}, 'observacion');
+
+  if (!Number.isSafeInteger(id) || id <= 0 ||
+      !Number.isSafeInteger(idPago) || idPago <= 0 ||
+      !Number.isSafeInteger(idMedioPago) || idMedioPago <= 0 ||
+      !Number.isFinite(montoComprobante) || montoComprobante <= 0 ||
+      !Number.isFinite(montoPago) || montoPago <= 0) {
+    const error = new Error('Los datos del registro y del pago deben ser válidos');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const resultado = await withTransaction(async (client) => {
+    const fechaResult = await client.query(
+      'SELECT fecha FROM operacion WHERE id_operacion = $1',
+      [id]
+    );
+    if (fechaResult.rows.length === 0) {
+      const error = new Error('La operación no existe');
+      error.statusCode = 404;
+      throw error;
+    }
+
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtextextended('caja-turno:' || $1::date::text, 0))`,
+      [fechaResult.rows[0].fecha]
+    );
+
+    const operacionResult = await client.query(
+      `SELECT id_operacion, id_cierre, id_comprobante, fecha, estado
+       FROM operacion
+       WHERE id_operacion = $1
+       FOR UPDATE`,
+      [id]
+    );
+    const operacion = operacionResult.rows[0];
+
+    if (!operacion) {
+      const error = new Error('La operación no existe');
+      error.statusCode = 404;
+      throw error;
+    }
+    if (String(operacion.estado).toUpperCase() === 'ANULADA') {
+      const error = new Error('No se puede editar una operación anulada');
+      error.statusCode = 409;
+      throw error;
+    }
+
+    if (operacion.id_cierre != null) {
+      const cierreResult = await client.query(
+        `SELECT estado
+         FROM cierre_caja
+         WHERE id_cierre = $1`,
+        [operacion.id_cierre]
+      );
+      if (String(cierreResult.rows[0]?.estado || '').toUpperCase() === 'CERRADO') {
+        const error = new Error('No se puede editar una operación de un turno ya cerrado');
+        error.statusCode = 400;
+        throw error;
+      }
+    }
+
+    const pagosResult = await client.query(
+      `SELECT id_pago, id_medio_pago, monto, referencia_bancaria, observacion, estado
+       FROM pago
+       WHERE id_operacion = $1
+       ORDER BY id_pago
+       FOR UPDATE`,
+      [id]
+    );
+    const pagoActual = pagosResult.rows.find((pago) => Number(pago.id_pago) === idPago);
+    if (!pagoActual) {
+      const error = new Error('El pago no pertenece a la operación indicada');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const medioPagoResult = await client.query(
+      `SELECT id_medio_pago,
+              CASE
+                WHEN LOWER(TRIM(nombre)) IN ('vale', 'deposito', 'depósito') THEN FALSE
+                ELSE es_efectivo
+              END AS es_efectivo
+       FROM medio_pago
+       WHERE id_medio_pago = $1 AND estado = TRUE`,
+      [idMedioPago]
+    );
+    const medioPago = medioPagoResult.rows[0];
+    if (!medioPago) {
+      const error = new Error('El medio de pago no existe o está inactivo');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const montoComprobanteRedondeado = Math.round((montoComprobante + Number.EPSILON) * 100) / 100;
+    const montoPagoRedondeado = Math.round((montoPago + Number.EPSILON) * 100) / 100;
+    const totalOtrosPagosCentimos = pagosResult.rows
+      .filter((pago) => Number(pago.id_pago) !== idPago && pago.estado !== 'ANULADO')
+      .reduce((total, pago) => total + Math.round(Number(pago.monto) * 100), 0);
+    const totalPagadoCentimos = totalOtrosPagosCentimos + Math.round(montoPagoRedondeado * 100);
+    const montoComprobanteCentimos = Math.round(montoComprobanteRedondeado * 100);
+
+    if (totalPagadoCentimos > montoComprobanteCentimos) {
+      const error = new Error('El total de pagos no puede superar el monto del comprobante');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const estadoPago = medioPago.es_efectivo ? 'VERIFICADO' : 'REGISTRADO';
+    const referenciaSolicitada = referenciaEnviada
+      ? (data.referencia_bancaria == null ? null : String(data.referencia_bancaria).trim() || null)
+      : pagoActual.referencia_bancaria;
+    const referenciaBancaria = medioPago.es_efectivo
+      ? null
+      : referenciaSolicitada;
+    const referenciaCambio = (pagoActual.referencia_bancaria || null) !== referenciaBancaria;
+    const observacionSolicitada = observacionEnviada
+      ? (data.observacion == null ? null : String(data.observacion).trim() || null)
+      : pagoActual.observacion;
+    const observacionPago = !medioPago.es_efectivo && referenciaCambio && !observacionEnviada
+      ? 'Referencia actualizada; requiere nueva conciliación'
+      : observacionSolicitada;
+    if (referenciaBancaria != null && referenciaBancaria.length > 100) {
+      const error = new Error('La referencia bancaria no puede superar los 100 caracteres');
+      error.statusCode = 400;
+      throw error;
+    }
+    if (observacionPago != null && observacionPago.length > 500) {
+      const error = new Error('La observación no puede superar los 500 caracteres');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const comprobanteActualizado = await updateComprobanteMonto(
+      operacion.id_comprobante,
+      montoComprobanteRedondeado,
+      client
+    );
+    const pagoActualizado = await updatePago(
+      idPago,
+      {
+        id_medio_pago: idMedioPago,
+        monto: montoPagoRedondeado,
+        referencia_bancaria: referenciaBancaria,
+        observacion: observacionPago,
+        estado: estadoPago
+      },
+      client
+    );
+
+    const estadoOperacion = totalPagadoCentimos === montoComprobanteCentimos
+      ? 'PAGADA'
+      : 'PENDIENTE';
+    const operacionActualizada = await updateOperacionMonto(
+      id,
+      montoComprobanteRedondeado,
+      idUsuario,
+      client
+    );
+    await client.query(
+      `UPDATE operacion
+       SET estado = $1
+       WHERE id_operacion = $2`,
+      [estadoOperacion, id]
+    );
+    operacionActualizada.estado = estadoOperacion;
+
+    if (!medioPago.es_efectivo) {
+      const observacionVerificacion = referenciaCambio
+        ? 'Referencia bancaria actualizada; requiere nueva conciliación'
+        : 'Pago actualizado; requiere nueva conciliación';
+      const verificacionResult = await client.query(
+        `SELECT id_verificacion
+         FROM verificacion_pago
+         WHERE id_pago = $1
+         FOR UPDATE`,
+        [idPago]
+      );
+      if (verificacionResult.rows.length > 0) {
+        await client.query(
+          `UPDATE verificacion_pago
+           SET estado_verificacion = 'PENDIENTE',
+               observacion = $1
+           WHERE id_pago = $2`,
+          [observacionVerificacion, idPago]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO verificacion_pago
+            (id_pago, id_usuario, monto_comparado, fecha_comparada,
+             referencia_bancaria_comparada, estado_verificacion, observacion)
+           VALUES ($1, $2, $3, $4, $5, 'PENDIENTE',
+             $6)`,
+          [
+            idPago,
+            idUsuario,
+            montoPagoRedondeado,
+            operacion.fecha,
+            null,
+            observacionVerificacion
+          ]
+        );
+      }
+    }
+
+    return {
+      operacion: operacionActualizada,
+      comprobante: comprobanteActualizado,
+      pago: pagoActualizado,
+      total_pagado: totalPagadoCentimos / 100
+    };
+  });
+
+  emitirEvento('operacion_actualizada', { id: Number(idOperacion) });
+  emitirEvento('pago_actualizado', { id: resultado.pago.id_pago });
+  return resultado;
+};
+
 // --- FUNCIÓN TRANSACCIONAL (Para guardar todo de golpe) ---
 
 export const registerOperacionUnificada = async (data) => {
@@ -356,28 +610,156 @@ export const registerOperacionUnificada = async (data) => {
     // 3. Crear pagos secuencialmente y conservar su índice de entrada.
     const createdPagos = [];
     const pagosPorIndice = [];
+    let totalPagosCentimos = 0;
     for (let index = 0; index < pagos.length; index += 1) {
       const pago = pagos[index];
       const medioPagoResult = await client.query(
-        `SELECT es_efectivo
+        `SELECT
+           id_medio_pago,
+           nombre,
+           CASE
+             WHEN LOWER(TRIM(nombre)) IN ('vale', 'deposito', 'depósito') THEN FALSE
+             ELSE es_efectivo
+           END AS es_efectivo
          FROM medio_pago
-         WHERE id_medio_pago = $1`,
+         WHERE id_medio_pago = $1 AND estado = TRUE`,
         [pago.id_medio_pago]
       );
 
-      const esEfectivo = medioPagoResult.rows.length > 0 && medioPagoResult.rows[0].es_efectivo;
-      const estadoInicial = esEfectivo ? 'VERIFICADO' : (pago.estado || 'REGISTRADO');
-      const pagoCreado = await createPago({
-        ...pago,
-        id_operacion: newOperacion.id_operacion,
-        estado: estadoInicial
-      }, client);
+      const medioPago = medioPagoResult.rows[0];
+      if (!medioPago) {
+        const error = new Error('El medio de pago no existe o está inactivo');
+        error.statusCode = 400;
+        throw error;
+      }
 
-      createdPagos.push(pagoCreado);
-      pagosPorIndice.push({ index, pago, pagoCreado, esEfectivo });
+      const esVale = String(medioPago.nombre || '').trim().toLowerCase() === 'vale';
+      const observacionesVale = esVale
+        ? construirObservacionesVale(pago.observacion)
+        : null;
+      const mediosParaRegistrar = [];
+      if (esVale) {
+        const montoEfectivo = Number(pago.monto_efectivo);
+        const montoVirtual = Number(pago.monto_virtual);
+        if (
+          !Number.isFinite(montoEfectivo) ||
+          !Number.isFinite(montoVirtual) ||
+          montoEfectivo <= 0 ||
+          montoVirtual <= 0
+        ) {
+          const error = new Error('El Vale requiere montos efectivo y virtual mayores que cero');
+          error.statusCode = 400;
+          throw error;
+        }
+
+        const mediosValeResult = await client.query(
+          `SELECT id_medio_pago, LOWER(TRIM(nombre)) AS nombre_normalizado
+           FROM medio_pago
+           WHERE estado = TRUE
+             AND LOWER(TRIM(nombre)) IN ('efectivo', 'vale')`
+        );
+        const idMedioEfectivo = mediosValeResult.rows.find(
+          (medio) => medio.nombre_normalizado === 'efectivo'
+        )?.id_medio_pago;
+        const idMedioVale = mediosValeResult.rows.find(
+          (medio) => medio.nombre_normalizado === 'vale'
+        )?.id_medio_pago;
+        if (!idMedioEfectivo || !idMedioVale) {
+          const error = new Error('Se requieren medios de pago activos "Efectivo" y "Vale"');
+          error.statusCode = 409;
+          throw error;
+        }
+
+        let idMedioVirtual = idMedioVale;
+        if (pago.id_medio_virtual !== undefined && pago.id_medio_virtual !== null) {
+          const medioVirtualResult = await client.query(
+            `SELECT id_medio_pago, nombre, es_efectivo
+             FROM medio_pago
+             WHERE id_medio_pago = $1 AND estado = TRUE`,
+            [pago.id_medio_virtual]
+          );
+          const medioVirtual = medioVirtualResult.rows[0];
+          if (
+            !medioVirtual ||
+            medioVirtual.es_efectivo ||
+            String(medioVirtual.nombre || '').trim().toLowerCase() === 'vale'
+          ) {
+            const error = new Error('El medio virtual seleccionado no es válido');
+            error.statusCode = 400;
+            throw error;
+          }
+          idMedioVirtual = medioVirtual.id_medio_pago;
+        }
+
+        const totalValeCentimos = Math.round(montoEfectivo * 100) + Math.round(montoVirtual * 100);
+        const montoEnviadoCentimos = Math.round(Number(pago.monto) * 100);
+        if (!Number.isFinite(montoEnviadoCentimos) || montoEnviadoCentimos !== totalValeCentimos) {
+          const error = new Error('El monto total del Vale no coincide con sus componentes');
+          error.statusCode = 400;
+          throw error;
+        }
+
+        totalPagosCentimos += totalValeCentimos;
+        mediosParaRegistrar.push(
+          {
+            id_medio_pago: idMedioEfectivo,
+            monto: montoEfectivo,
+            referencia_bancaria: null,
+            es_efectivo: true,
+            observacion: observacionesVale.observacionEfectivo
+          },
+          {
+            id_medio_pago: idMedioVirtual,
+            monto: montoVirtual,
+            referencia_bancaria: pago.referencia_bancaria ?? null,
+            es_efectivo: false,
+            observacion: observacionesVale.observacionVirtual
+          }
+        );
+      } else {
+        const montoPago = Number(pago.monto);
+        if (!Number.isFinite(montoPago) || montoPago <= 0) {
+          const error = new Error('El monto del pago debe ser mayor que cero');
+          error.statusCode = 400;
+          throw error;
+        }
+        totalPagosCentimos += Math.round(montoPago * 100);
+        mediosParaRegistrar.push({
+          id_medio_pago: medioPago.id_medio_pago,
+          monto: montoPago,
+          referencia_bancaria: medioPago.es_efectivo ? null : pago.referencia_bancaria ?? null,
+          es_efectivo: medioPago.es_efectivo,
+          observacion: pago.observacion
+        });
+      }
+
+      for (const medio of mediosParaRegistrar) {
+        const estadoInicial = medio.es_efectivo
+          ? 'VERIFICADO'
+          : (pago.estado || 'REGISTRADO');
+        const pagoCreado = await createPago({
+          ...pago,
+          id_operacion: newOperacion.id_operacion,
+          id_medio_pago: medio.id_medio_pago,
+          monto: medio.monto,
+          referencia_bancaria: medio.referencia_bancaria,
+          observacion: medio.observacion,
+          estado: estadoInicial
+        }, client);
+
+        createdPagos.push(pagoCreado);
+        pagosPorIndice.push({ index, pago, pagoCreado, esEfectivo: medio.es_efectivo });
+      }
     }
 
-    // index_pago solo se usa para vincular en memoria; no existe en evidencia.
+    const montoOperacionCentimos = Math.round(Number(operacion?.monto || comprobante?.monto || 0) * 100);
+    if (!Number.isFinite(montoOperacionCentimos) || totalPagosCentimos > montoOperacionCentimos) {
+      const error = new Error('El total de pagos no puede superar el monto de la operación');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    // Los índices de asociación solo se usan en memoria; no existen en evidencia.
     const { createdEvidencias, evidenciasPorPago } = await crearEvidenciasOperacion({
       listaEvidencias,
       id_operacion: newOperacion.id_operacion,

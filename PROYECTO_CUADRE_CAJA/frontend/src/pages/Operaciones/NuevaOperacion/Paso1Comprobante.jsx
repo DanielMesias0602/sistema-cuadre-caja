@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { AlertCircle, CheckCircle, ArrowRight, RefreshCw, Calculator, ChevronDown, X } from 'lucide-react';
+import { AlertCircle, CheckCircle, ArrowRight, RefreshCw, Calculator, ChevronDown, X, Loader2 } from 'lucide-react';
 import ocrService from '../../../services/ocr.service';
 import api from '../../../lib/api';
 import { SingleDatePicker } from '../../../components/ui/SingleDatePicker';
@@ -21,8 +21,35 @@ const normalizarHoraOCR = (hora) => {
   return `${String(horas + 12).padStart(2, '0')}:${String(minutos).padStart(2, '0')}:${String(segundos).padStart(2, '0')}`;
 };
 
+const parseFecha = (fechaStr) => {
+  if (!fechaStr) return null;
+  if (fechaStr instanceof Date) {
+    return Number.isNaN(fechaStr.getTime()) ? null : fechaStr;
+  }
+
+  const texto = String(fechaStr).trim();
+  const fechaISO = texto.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|T)/);
+  const fechaLatina = texto.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (!fechaISO && !fechaLatina) return null;
+
+  const [anio, mes, dia] = fechaISO
+    ? fechaISO.slice(1).map(Number)
+    : [fechaLatina[3], fechaLatina[2], fechaLatina[1]].map(Number);
+  const fecha = new Date(anio, mes - 1, dia);
+
+  if (
+    fecha.getFullYear() !== anio
+    || fecha.getMonth() !== mes - 1
+    || fecha.getDate() !== dia
+  ) {
+    return null;
+  }
+  return fecha;
+};
+
 export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack }) {
   const [loading, setLoading] = useState(false);
+  const [verificandoComprobante, setVerificandoComprobante] = useState(false);
   const [error, setError] = useState(null);
   const [ocrData, setOcrData] = useState(null);
   const [modo, setModo] = useState(datosIniciales?.evidencia ? 'ocr' : null);
@@ -62,8 +89,26 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
 
   const convertirFecha = (fecha) => {
     if (!fecha) return '';
-    const [dia, mes, anio] = fecha.split('/');
-    if (dia && mes && anio) return `${anio}-${mes}-${dia}`;
+    if (fecha instanceof Date && !Number.isNaN(fecha.getTime())) {
+      const anio = fecha.getFullYear();
+      const mes = String(fecha.getMonth() + 1).padStart(2, '0');
+      const dia = String(fecha.getDate()).padStart(2, '0');
+      return `${anio}-${mes}-${dia}`;
+    }
+
+    const texto = String(fecha).trim();
+    const fechaISO = texto.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|T)/);
+    if (fechaISO) {
+      const fechaNormalizada = `${fechaISO[1]}-${fechaISO[2]}-${fechaISO[3]}`;
+      return parseFecha(fechaNormalizada) ? fechaNormalizada : '';
+    }
+
+    const fechaLatina = texto.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+    if (fechaLatina) {
+      const fechaNormalizada = `${fechaLatina[3]}-${fechaLatina[2]}-${fechaLatina[1]}`;
+      return parseFecha(fechaNormalizada) ? fechaNormalizada : '';
+    }
+
     return '';
   };
 
@@ -279,7 +324,8 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
   const handleNext = async () => {
     if (!validarFormulario()) return;
 
-    setLoading(true);
+    if (verificandoComprobante) return;
+    setVerificandoComprobante(true);
     setWarningDuplicado(null);
 
     try {
@@ -294,7 +340,6 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
       if (res.data?.exists) {
         // ENCONTRAMOS UN POSIBLE DUPLICADO: Mostramos advertencia y DETENEMOS
         setWarningDuplicado(res.data.data);
-        setLoading(false);
         return; 
       }
 
@@ -305,7 +350,7 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
       console.error('Error verificando comprobante:', err);
       onNext({ comprobante: formData });
     } finally {
-      setLoading(false);
+      setVerificandoComprobante(false);
     }
   };
 
@@ -628,7 +673,7 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
                 name="tipo_comprobante"
                 value={formData.tipo_comprobante}
                 onChange={(e) => handleChange('tipo_comprobante', e.target.value)}
-                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
+                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
               >
                 <option value="">Seleccionar...</option>
                 <option value="BOLETA">Boleta</option>
@@ -647,7 +692,7 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
                 value={formData.serie}
                 onChange={(e) => handleChange('serie', e.target.value)}
                 placeholder="Ej: BE02"
-                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
+                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
               />
             </div>
 
@@ -662,7 +707,7 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
                 value={formData.numero}
                 onChange={(e) => handleChange('numero', e.target.value)}
                 placeholder="Ej: 00024034"
-                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
+                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
               />
             </div>
 
@@ -671,9 +716,10 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
                 Fecha *
               </label>
               <SingleDatePicker
-                value={formData.fecha}
+                value={parseFecha(formData.fecha)}
                 onChange={(nuevaFecha) => handleChange('fecha', nuevaFecha)}
                 placeholder="Seleccionar fecha"
+                clearable
               />
             </div>
 
@@ -690,7 +736,7 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
                 placeholder="0.00"
                 step="0.01"
                 min="0"
-                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
+                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
               />
             </div>
 
@@ -701,12 +747,14 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
               <input
                 type="time"
                 name="hora"
+                step="1"
+                lang="es-ES"
                 value={formData.hora}
                 onChange={(e) => {
                   horaEditadaManualmenteRef.current = true;
                   handleChange('hora', e.target.value);
                 }}
-                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
+                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 dark:[color-scheme:dark] focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
               />
             </div>
 
@@ -721,7 +769,7 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
                 value={formData.cliente || ''}
                 onChange={(e) => handleChange('cliente', e.target.value)}
                 placeholder="Nombre del cliente"
-                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
+                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
               />
             </div>
 
@@ -736,7 +784,7 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
                 value={formData.vendedor}
                 onChange={(e) => handleChange('vendedor', e.target.value)}
                 placeholder="Nombre del vendedor"
-                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
+                className="w-full px-3 sm:px-4 py-2 sm:py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:ring-2 focus:ring-brand-orange focus:border-brand-orange outline-none transition"
               />
             </div>
 
@@ -812,10 +860,20 @@ export function Paso1Comprobante({ datosIniciales, onDataChange, onNext, onBack 
           <button
             type="button"
             onClick={handleNext}
-            className="flex items-center justify-center gap-2 px-4 sm:px-6 py-2.5 sm:py-3 bg-brand-orange hover:bg-brand-orange-hover text-white rounded-xl font-semibold text-sm transition shadow-md dark:shadow-none disabled:opacity-50"
+            disabled={verificandoComprobante}
+            className="flex items-center justify-center gap-2 px-4 sm:px-6 py-2.5 sm:py-3 bg-brand-orange hover:bg-brand-orange-hover text-white rounded-xl font-semibold text-sm transition shadow-md dark:shadow-none disabled:cursor-wait disabled:opacity-70"
           >
-            Continuar con los pagos
-            <ArrowRight className="w-4 h-4 sm:w-5 sm:h-5" />
+            {verificandoComprobante ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Verificando comprobante...
+              </>
+            ) : (
+              <>
+                Continuar con los pagos
+                <ArrowRight className="w-4 h-4 sm:w-5 sm:h-5" />
+              </>
+            )}
           </button>
         </div>
       </div>

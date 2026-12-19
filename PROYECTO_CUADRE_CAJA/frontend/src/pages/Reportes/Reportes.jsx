@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import ReactDOM from 'react-dom/client';
 import api from '../../lib/api';
-import { useSocket } from '../../hooks/useSocket';
+import { useDatosActualizados } from '../../hooks/useSocket';
 import jsPDF from 'jspdf';
 import ExcelJS from 'exceljs';
 import html2canvas from 'html2canvas';
@@ -13,6 +13,7 @@ import {
   YAxis,
   CartesianGrid,
   Tooltip,
+  LabelList,
   ResponsiveContainer
 } from 'recharts';
 import {
@@ -25,9 +26,9 @@ import {
   Calendar,
 } from 'lucide-react';
 import { notifyToast } from '../../components/ui/toastEvents';
+import { esPagoVale } from '../../utils/pago';
 
 export function Reportes() {
-  const socket = useSocket();
   const [operaciones, setOperaciones] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -56,27 +57,30 @@ export function Reportes() {
     void Promise.resolve().then(cargarDatos);
   }, [cargarDatos]);
 
-  useEffect(() => {
-    if (!socket) return undefined;
-    const actualizarReportes = () => {
-      void cargarDatos();
-    };
-    const eventos = [
-      'operacion_creada',
-      'pago_actualizado',
-      'salida_creada',
-      'ajuste_creado',
-    ];
-    eventos.forEach((evento) => socket.on(evento, actualizarReportes));
-
-    return () => {
-      eventos.forEach((evento) => socket.off(evento, actualizarReportes));
-    };
-  }, [socket, cargarDatos]);
+  useDatosActualizados(() => {
+    void cargarDatos();
+  });
 
   const formatCurrency = (val) => {
     const num = Number(val || 0);
     return `S/ ${num.toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  };
+
+  const obtenerPagosAgrupados = (pagos) => {
+    const pagosVale = pagos.filter(esPagoVale);
+    const pagosRegulares = pagos.filter((pago) => !esPagoVale(pago));
+    return [
+      ...pagosRegulares.map((pago) => ({
+        medio: pago.medio_pago || pago.nombre_medio || 'Efectivo',
+        monto: Number(pago.monto || 0),
+      })),
+      ...(pagosVale.length > 0
+        ? [{
+            medio: 'Vale',
+            monto: pagosVale.reduce((total, pago) => total + Number(pago.monto || 0), 0),
+          }]
+        : []),
+    ];
   };
 
   const formatearFechaISO = (fecha) => {
@@ -160,6 +164,16 @@ export function Reportes() {
       if (hastaISO && fecha > hastaISO) return false;
       if (String(op.estado_operacion || op.estado || '').trim().toUpperCase() === 'ANULADA') return false;
       return true;
+    }).sort((a, b) => {
+      const fechaA = normalizarFechaISO(a.fecha);
+      const fechaB = normalizarFechaISO(b.fecha);
+      const ordenFecha = fechaA.localeCompare(fechaB);
+      if (ordenFecha !== 0) return ordenFecha;
+      return String(a.id_operacion || '').localeCompare(
+        String(b.id_operacion || ''),
+        'es',
+        { numeric: true }
+      );
     });
 
     const obtenerGrupo = (op) => {
@@ -181,7 +195,7 @@ export function Reportes() {
     }, {});
 
     const grupos = Object.values(gruposPorClave)
-      .sort((a, b) => b.clave.localeCompare(a.clave))
+      .sort((a, b) => a.clave.localeCompare(b.clave))
       .map((grupo) => ({
         ...grupo,
         total: grupo.operaciones.reduce(
@@ -194,6 +208,40 @@ export function Reportes() {
   };
 
   const obtenerMontoOperacion = (op) => Number(op.monto ?? op.monto_operacion ?? 0);
+
+  const calcularResumenPagos = (listaOperaciones) => {
+    const totalIngresos = listaOperaciones.reduce(
+      (total, operacion) => total + obtenerMontoOperacion(operacion),
+      0
+    );
+    const resumen = listaOperaciones.reduce((totales, operacion) => {
+      const pagos = Array.isArray(operacion.pagos) ? operacion.pagos : [];
+      pagos.forEach((pago) => {
+        if (String(pago.estado || '').trim().toUpperCase() === 'ANULADO') return;
+
+        const monto = Number(pago.monto || 0);
+        if (esPagoVale(pago)) {
+          totales.totalVale += monto;
+          return;
+        }
+        const medio = String(pago.medio_pago || pago.nombre_medio || '')
+          .trim()
+          .toLowerCase();
+        if (medio.includes('efectivo')) {
+          totales.totalEfectivo += monto;
+        } else {
+          totales.totalNoEfectivo += monto;
+        }
+      });
+      return totales;
+    }, { totalEfectivo: 0, totalNoEfectivo: 0, totalVale: 0 });
+
+    return {
+      totalIngresos,
+      ...resumen,
+      totalGeneral: resumen.totalEfectivo + resumen.totalNoEfectivo + resumen.totalVale,
+    };
+  };
 
   const cargarImagenBase64 = (url) => {
     return new Promise((resolve, reject) => {
@@ -284,7 +332,8 @@ export function Reportes() {
         }
 
         const op = item.data;
-        const pagos = Array.isArray(op.pagos) ? op.pagos : [];
+        const pagosOriginales = Array.isArray(op.pagos) ? op.pagos : [];
+        const pagos = obtenerPagosAgrupados(pagosOriginales);
         const alturaFila = 15 + (pagos.length > 1 ? (pagos.length - 1) * 6.5 : 0);
 
         if (y + alturaFila > 190) {
@@ -332,14 +381,13 @@ export function Reportes() {
 
         let pagoY = y + 9.5;
         if (pagos.length > 0) {
-          pagos.forEach(p => {
+          pagos.forEach((p) => {
             doc.setFont('helvetica', 'bold');
             doc.setFontSize(8);
             doc.setTextColor(30, 41, 59);
-            const medio = p.medio_pago || p.nombre_medio || 'Efectivo';
-            doc.text(`${medio}:`, X_MEDIOS, pagoY);
+            doc.text(`${p.medio}:`, X_MEDIOS, pagoY);
             doc.setFont('helvetica', 'normal');
-            doc.text(`S/ ${Number(p.monto || 0).toFixed(2)}`, X_MEDIOS + 35, pagoY);
+            doc.text(`S/ ${p.monto.toFixed(2)}`, X_MEDIOS + 35, pagoY);
             pagoY += 6;
           });
         } else {
@@ -353,11 +401,18 @@ export function Reportes() {
         doc.setFontSize(7);
         doc.setTextColor(148, 163, 184);
         doc.text('REFERENCIA', X_REFERENCIA, y + 5);
-        const refGeneral = pagos.find(p => p.referencia && p.referencia !== 'None')?.referencia;
+        const refGeneral = pagosOriginales.find(
+          (pago) => (pago.referencia_bancaria || pago.referencia) &&
+            (pago.referencia_bancaria || pago.referencia) !== 'None'
+        );
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(8);
         doc.setTextColor(100, 116, 139);
-        doc.text(refGeneral || '-', X_REFERENCIA, y + 9.5);
+        doc.text(
+          refGeneral ? refGeneral.referencia_bancaria || refGeneral.referencia : '-',
+          X_REFERENCIA,
+          y + 9.5
+        );
 
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(7);
@@ -414,6 +469,7 @@ export function Reportes() {
         periodo: grupo.titulo || grupo.fecha,
         monto: grupo.total,
       }));
+      const resumen = calcularResumenPagos(operacionesFiltradas);
 
       // 2. Crear un contenedor invisible para renderizar el gráfico
       const chartContainer = document.createElement('div');
@@ -427,15 +483,28 @@ export function Reportes() {
       // 3. Renderizar Recharts en el contenedor
       const root = ReactDOM.createRoot(chartContainer);
       root.render(
-        <ResponsiveContainer width="100%" height="100%">
-          <BarChart data={chartData} margin={{ top: 20, right: 30, left: 20, bottom: 5 }}>
-            <CartesianGrid strokeDasharray="3 3" />
-            <XAxis dataKey="periodo" />
-            <YAxis />
-            <Tooltip formatter={(value) => `S/ ${Number(value).toFixed(2)}`} />
-            <Bar dataKey="monto" fill="#1E3A8A" name="Ventas (S/)" />
-          </BarChart>
-        </ResponsiveContainer>
+        <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column' }}>
+          <div style={{ textAlign: 'center', fontWeight: 'bold', padding: '8px 0 2px', color: '#0f172a' }}>
+            Ingresos por periodo
+          </div>
+          <div style={{ flex: 1, minHeight: 0 }}>
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={chartData} margin={{ top: 28, right: 30, left: 20, bottom: 5 }}>
+                <CartesianGrid strokeDasharray="3 3" />
+                <XAxis dataKey="periodo" />
+                <YAxis />
+                <Tooltip formatter={(value) => `S/ ${Number(value).toFixed(2)}`} />
+                <Bar dataKey="monto" fill="#1E3A8A" name="Ventas (S/)">
+                  <LabelList
+                    dataKey="monto"
+                    position="top"
+                    formatter={(value) => `S/ ${Number(value).toFixed(2)}`}
+                  />
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
       );
 
       // 4. Esperar a que Recharts se renderice
@@ -457,13 +526,13 @@ export function Reportes() {
       worksheet.headerFooter.oddHeader = `&C${obtenerEtiquetaReporte()}`;
 
       worksheet.columns = [
-        { header: 'Periodo', key: 'periodo', width: 24 },
-        { header: 'Fecha de referencia', key: 'fecha', width: 18 },
-        { header: 'Operaciones', key: 'operaciones', width: 15 },
-        { header: 'Comprobantes', key: 'comprobantes', width: 40 },
-        { header: 'Clientes', key: 'clientes', width: 35 },
-        { header: 'Medios de pago', key: 'medios', width: 28 },
-        { header: 'Total (S/)', key: 'monto', width: 16 },
+        { header: 'Fecha', key: 'fecha', width: 16 },
+        { header: 'Tipo', key: 'tipo', width: 20 },
+        { header: 'Serie-Número', key: 'comprobante', width: 24 },
+        { header: 'Cliente', key: 'cliente', width: 36 },
+        { header: 'Medio de Pago', key: 'medios', width: 30 },
+        { header: 'Referencia', key: 'referencia', width: 28 },
+        { header: 'Monto (S/)', key: 'monto', width: 18 },
       ];
 
       // Estilo de la cabecera
@@ -471,32 +540,58 @@ export function Reportes() {
       headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
       headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
       headerRow.alignment = { vertical: 'middle', horizontal: 'center' };
+      headerRow.height = 24;
+      worksheet.autoFilter = { from: 'A1', to: 'G1' };
 
-      grupos.forEach((grupo, index) => {
-        const comprobantes = [...new Set(grupo.operaciones.map(
-          (op) => `${op.tipo_comprobante || 'COMPROBANTE'} ${op.serie || ''}-${op.numero || ''}`.trim()
-        ))];
-        const clientes = [...new Set(grupo.operaciones.map((op) => op.cliente).filter(Boolean))];
-        const medios = [...new Set(grupo.operaciones.flatMap((op) => (
-          Array.isArray(op.pagos) ? op.pagos : []
-        )).map((pago) => pago.medio_pago || pago.nombre_medio || 'Efectivo'))];
+      operacionesFiltradas.forEach((op, index) => {
+        const pagosOriginales = Array.isArray(op.pagos) ? op.pagos : [];
+        const pagos = obtenerPagosAgrupados(pagosOriginales);
+        const medios = [...new Set(pagos
+          .map((pago) => pago.medio)
+          .filter(Boolean))];
+        const referencias = pagosOriginales
+          .map((pago) => pago.referencia_bancaria || pago.referencia)
+          .filter((referencia) => referencia != null && String(referencia).trim() !== '');
+        const fechaISO = normalizarFechaISO(op.fecha);
         const row = worksheet.addRow({
-          periodo: grupo.titulo || grupo.fecha,
-          fecha: grupo.fecha,
-          operaciones: grupo.operaciones.length,
-          comprobantes: comprobantes.join(', ') || '-',
-          clientes: clientes.join(', ') || '-',
-          medios: medios.join(', ') || '-',
-          monto: grupo.total,
+          fecha: fechaISO ? new Date(`${fechaISO}T00:00:00.000Z`) : '',
+          tipo: op.tipo_comprobante || 'COMPROBANTE',
+          comprobante: `${op.serie || ''}-${op.numero || ''}`.replace(/^-|-$/g, '') || '-',
+          cliente: op.cliente || '-',
+          medios: medios.join(' | ') || '-',
+          referencia: referencias.join(' | ') || '-',
+          monto: obtenerMontoOperacion(op),
         });
+        row.getCell('fecha').numFmt = 'dd/mm/yyyy';
         row.getCell('monto').numFmt = '"S/" #,##0.00';
-        row.getCell('operaciones').alignment = { horizontal: 'center' };
+        row.alignment = { vertical: 'middle' };
+        row.getCell('monto').alignment = { horizontal: 'right', vertical: 'middle' };
 
-        if (index % 2 === 0) {
+        if (index % 2 === 1) {
           row.eachCell((cell) => {
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
           });
         }
+      });
+
+      worksheet.addRow([]);
+      worksheet.addRow([]);
+      worksheet.addRow([]);
+      const filaResumen = worksheet.addRow(['RESUMEN', 'MONTO (S/)']);
+      filaResumen.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      filaResumen.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+      filaResumen.alignment = { vertical: 'middle' };
+      [
+        ['Total Ingresos', resumen.totalIngresos],
+        ['Total Efectivo', resumen.totalEfectivo],
+        ['Total No Efectivo', resumen.totalNoEfectivo],
+        ['Total Vale', resumen.totalVale],
+        ['Total General', resumen.totalGeneral],
+      ].forEach(([etiqueta, monto]) => {
+        const fila = worksheet.addRow([etiqueta, monto]);
+        fila.font = { bold: true };
+        fila.getCell(2).numFmt = '"S/" #,##0.00';
+        fila.getCell(2).alignment = { horizontal: 'right' };
       });
 
       // Insertar la imagen del gráfico en el Excel (Columna H, Fila 2)
@@ -528,7 +623,8 @@ export function Reportes() {
   // --- EXPORTACIÓN PDF VISUAL ---
   const exportarPDFVisual = async () => {
     try {
-      const { grupos: gruposProcesados } = obtenerDatosProcesados();
+      const { operacionesFiltradas, grupos: gruposProcesados } = obtenerDatosProcesados();
+      const resumen = calcularResumenPagos(operacionesFiltradas);
       const esOperacionRelevante = (op) => {
         const pagos = Array.isArray(op.pagos) ? op.pagos : [];
         const tienePagoNoEfectivo = pagos.some((p) => {
@@ -605,11 +701,13 @@ export function Reportes() {
       const GAP = 3;
       const MARGIN_TOP_BLOCKS = 32;
       const MARGIN_BOTTOM = 12;
+      const GROUP_HEADER_HEIGHT = 8;
 
       const usableWidth = pageWidth - 2 * MARGIN_X - (COLS - 1) * GAP;
       const blockWidth = usableWidth / COLS;
 
-      const usableHeight = pageHeight - MARGIN_TOP_BLOCKS - MARGIN_BOTTOM - (FILAS - 1) * GAP;
+      const gridStartY = MARGIN_TOP_BLOCKS + GROUP_HEADER_HEIGHT;
+      const usableHeight = pageHeight - gridStartY - MARGIN_BOTTOM - (FILAS - 1) * GAP;
       const blockHeight = usableHeight / FILAS;
 
       const obtenerImagenBase64 = async (evidencia) => {
@@ -742,9 +840,14 @@ export function Reportes() {
             ).values(),
           ];
           const pagos = Array.isArray(op.pagos) ? op.pagos : [];
+          const pagosVale = pagos.filter(esPagoVale);
           const pagoEvidencia = pagos.find((p) => !String(p.medio_pago || p.nombre_medio || '').toLowerCase().includes('efectivo'));
-          const medioEvidencia = pagoEvidencia?.medio_pago || pagoEvidencia?.nombre_medio || 'Transferencia';
-          const montoEvidencia = pagoEvidencia ? `S/ ${Number(pagoEvidencia.monto).toFixed(2)}` : '';
+          const medioEvidencia = pagosVale.length > 0
+            ? 'Vale'
+            : pagoEvidencia?.medio_pago || pagoEvidencia?.nombre_medio || 'Transferencia';
+          const montoEvidencia = pagosVale.length > 0
+            ? `S/ ${pagosVale.reduce((total, pago) => total + Number(pago.monto || 0), 0).toFixed(2)}`
+            : pagoEvidencia ? `S/ ${Number(pagoEvidencia.monto).toFixed(2)}` : '';
 
           doc.setFont('helvetica', 'normal');
           doc.setFontSize(4.5);
@@ -816,13 +919,53 @@ export function Reportes() {
         }
       }
 
-      const pageCount = doc.internal.getNumberOfPages();
-      for (let p = 1; p <= pageCount; p++) {
+      doc.addPage();
+      dibujarCabecera();
+
+      const summaryX = 25;
+      const summaryY = 48;
+      const summaryWidth = pageWidth - 50;
+      const summaryRowHeight = 12;
+      const summaryRows = [
+        ['Total Ingresos', resumen.totalIngresos],
+        ['Total Efectivo', resumen.totalEfectivo],
+        ['Total No Efectivo', resumen.totalNoEfectivo],
+        ['Total Vale', resumen.totalVale],
+        ['Total General', resumen.totalGeneral],
+      ];
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(12);
+      doc.setTextColor(15, 23, 42);
+      doc.text('RESUMEN DE INGRESOS Y PAGOS', pageWidth / 2, summaryY - 10, { align: 'center' });
+
+      doc.setFillColor(30, 58, 138);
+      doc.roundedRect(summaryX, summaryY, summaryWidth, summaryRowHeight, 1.5, 1.5, 'F');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9);
+      doc.setTextColor(255, 255, 255);
+      doc.text('Concepto', summaryX + 6, summaryY + 8);
+      doc.text('Monto', summaryX + summaryWidth - 6, summaryY + 8, { align: 'right' });
+
+      summaryRows.forEach(([label, amount], index) => {
+        const rowY = summaryY + summaryRowHeight + index * summaryRowHeight;
+        doc.setFillColor(index % 2 === 0 ? 248 : 255, index % 2 === 0 ? 250 : 255, index % 2 === 0 ? 252 : 255);
+        doc.setDrawColor(226, 232, 240);
+        doc.roundedRect(summaryX, rowY, summaryWidth, summaryRowHeight, 1, 1, 'FD');
+        doc.setFont('helvetica', label === 'Total General' ? 'bold' : 'normal');
+        doc.setFontSize(9);
+        doc.setTextColor(30, 41, 59);
+        doc.text(label, summaryX + 6, rowY + 8);
+        doc.text(`S/ ${Number(amount).toFixed(2)}`, summaryX + summaryWidth - 6, rowY + 8, { align: 'right' });
+      });
+
+      const totalPages = doc.internal.getNumberOfPages();
+      for (let p = 1; p <= totalPages; p++) {
         doc.setPage(p);
         doc.setFontSize(7);
         doc.setFont('helvetica', 'normal');
         doc.setTextColor(148, 163, 184);
-        doc.text(`Página ${p} de ${pageCount} | Sistema de Cuadre de Caja - FINITO`, pageWidth / 2, pageHeight - 6, { align: 'center' });
+        doc.text(`Página ${p} de ${totalPages} | Sistema de Cuadre de Caja - FINITO`, pageWidth / 2, pageHeight - 6, { align: 'center' });
       }
 
       doc.save(`REPORTE_CONCILIACION_VISUAL_${new Date().toLocaleDateString('en-CA')}.pdf`);
@@ -919,7 +1062,7 @@ export function Reportes() {
           type="button"
           onClick={exportarPDF}
           disabled={loading}
-          className="group relative overflow-hidden rounded-3xl bg-gradient-to-br from-blue-500 to-blue-700 p-4 sm:p-6 text-left shadow-lg transition-all hover:scale-[1.02] hover:shadow-xl h-56 sm:h-64 dark:shadow-none"
+          className="group relative min-h-56 overflow-hidden rounded-3xl bg-gradient-to-br from-blue-500 to-blue-700 p-4 text-left shadow-lg transition-all hover:scale-[1.02] hover:shadow-xl dark:shadow-none sm:min-h-64 sm:p-6"
         >
           <img
             src={`${import.meta.env.BASE_URL}pdf-icon.png`}
@@ -943,7 +1086,7 @@ export function Reportes() {
           type="button"
           onClick={exportarExcel}
           disabled={loading}
-          className="group relative overflow-hidden rounded-3xl bg-gradient-to-br from-emerald-500 to-emerald-700 p-4 sm:p-6 text-left shadow-lg transition-all hover:scale-[1.02] hover:shadow-xl h-56 sm:h-64 dark:shadow-none"
+          className="group relative min-h-56 overflow-hidden rounded-3xl bg-gradient-to-br from-emerald-500 to-emerald-700 p-4 text-left shadow-lg transition-all hover:scale-[1.02] hover:shadow-xl dark:shadow-none sm:min-h-64 sm:p-6"
         >
           <img
             src={`${import.meta.env.BASE_URL}excel-icon.png`}
@@ -967,7 +1110,7 @@ export function Reportes() {
           type="button"
           onClick={exportarPDFVisual}
           disabled={loading}
-          className="group relative overflow-hidden rounded-3xl bg-gradient-to-br from-violet-500 to-violet-700 p-4 sm:p-6 text-left shadow-lg transition-all hover:scale-[1.02] hover:shadow-xl h-56 sm:h-64 dark:shadow-none"
+          className="group relative min-h-56 overflow-hidden rounded-3xl bg-gradient-to-br from-violet-500 to-violet-700 p-4 text-left shadow-lg transition-all hover:scale-[1.02] hover:shadow-xl dark:shadow-none sm:min-h-64 sm:p-6"
         >
           <img
             src={`${import.meta.env.BASE_URL}aura-icon.png`}
@@ -996,7 +1139,7 @@ export function Reportes() {
             </div>
             <div className="min-w-0">
               <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">Resumen del Periodo</p>
-              <p className="text-[10px] sm:text-xs text-slate-500 truncate dark:text-slate-400">
+              <p className="break-words text-[10px] sm:text-xs text-slate-500 dark:text-slate-400">
                 {fechaDesde && fechaHasta
                   ? `Mostrando operaciones del ${formatearFecha(fechaDesde)} al ${formatearFecha(fechaHasta)}`
                   : fechaDesde

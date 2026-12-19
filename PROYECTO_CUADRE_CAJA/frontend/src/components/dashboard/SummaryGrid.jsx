@@ -1,49 +1,19 @@
 import { FileText, Clock, Wallet, AlertTriangle, Calendar, Layers, ShieldAlert, ShieldCheck, CheckCircle2 } from 'lucide-react';
-import { useMemo } from 'react';
 
-export function SummaryGrid({ filteredOps }) {
+export function SummaryGrid({ summary = {} }) {
   const formatCurrency = (val) => {
     const num = Number(val || 0);
     return `S/ ${num.toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   };
 
-  const kpis = useMemo(() => {
-    const totalOps = filteredOps.length;
-    const operacionesValidas = filteredOps.filter(
-      (op) => String(op.estado_operacion || op.estado || '').toUpperCase() !== 'ANULADA'
-    );
-
-    const opsPagadas = filteredOps.filter(op => {
-      const e = String(op.estado_operacion || op.estado || '').toUpperCase();
-      return e === 'PAGADA' || e === 'VERIFICADA' || e === 'COMPLETADO';
-    }).length;
-
-    const opsPendientes = filteredOps.filter(op => {
-      const e = String(op.estado_operacion || op.estado || '').toUpperCase();
-      return e === 'PENDIENTE';
-    }).length;
-
-    const efectivoEsperado = operacionesValidas.reduce((acc, op) => {
-      const pagos = Array.isArray(op.pagos) ? op.pagos : [];
-      const efectivo = pagos.reduce((sum, p) => {
-        if (p.es_efectivo === true || (p.medio_pago || '').toLowerCase().includes('efectivo')) {
-          return sum + Number(p.monto || 0);
-        }
-        return sum;
-      }, 0);
-      return acc + efectivo;
-    }, 0);
-
-    const reqVerificacion = filteredOps.filter(op => op.requiere_verificacion === true).length;
-
-    const montoTotal = operacionesValidas.reduce((acc, op) => {
-      const pagos = Array.isArray(op.pagos) ? op.pagos : [];
-      const sumaPagos = pagos.reduce((sum, p) => sum + Number(p.monto || 0), 0);
-      return acc + sumaPagos;
-    }, 0);
-
-    return { totalOps, opsPagadas, opsPendientes, efectivoEsperado, reqVerificacion, montoTotal };
-  }, [filteredOps]);
+  const kpis = {
+    totalOps: Number(summary.total_ops || 0),
+    opsPagadas: Number(summary.ops_pagadas || 0),
+    opsPendientes: Number(summary.ops_pendientes || 0),
+    efectivoEsperado: Number(summary.efectivo_esperado || 0),
+    reqVerificacion: Number(summary.req_verificacion || 0),
+    montoTotal: Number(summary.monto_total || 0),
+  };
 
   const sinOpsPendientes = kpis.opsPendientes === 0;
   const pendStyles = sinOpsPendientes
@@ -105,7 +75,7 @@ export function SummaryGrid({ filteredOps }) {
         };
 
   return (
-    <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-5 sm:gap-4 mb-4 sm:mb-6">
+    <div className="mb-4 grid grid-cols-1 gap-3 sm:mb-6 sm:grid-cols-2 lg:grid-cols-4 sm:gap-4 2xl:grid-cols-5">
       {/* Card 1: Operaciones Registradas */}
       <div className="relative bg-white dark:bg-slate-800/80 p-3 sm:p-5 rounded-2xl border border-gray-100 dark:border-slate-600 shadow-xs dark:shadow-none overflow-hidden group hover:shadow-md dark:hover:border-slate-600 transition">
         <div className="absolute top-0 left-0 right-0 h-1 bg-blue-600"></div>
@@ -195,7 +165,7 @@ export function SummaryGrid({ filteredOps }) {
       </div>
 
       {/* Card 5: Requieren Verificación */}
-      <div className="relative bg-white dark:bg-slate-800/80 p-3 sm:p-5 rounded-2xl border border-gray-100 dark:border-slate-600 shadow-xs dark:shadow-none overflow-hidden group hover:shadow-md dark:hover:border-slate-600 transition col-span-2 md:col-span-1">
+      <div className="relative col-span-1 overflow-hidden rounded-2xl border border-gray-100 bg-white p-3 shadow-xs transition group hover:shadow-md dark:border-slate-600 dark:bg-slate-800/80 dark:shadow-none dark:hover:border-slate-600 sm:col-span-2 sm:p-5 lg:col-span-1">
         <div className={`absolute top-0 left-0 right-0 h-1 ${reqStyles.barColor}`}></div>
         <div className="flex items-start justify-between gap-2">
           <div className="flex flex-col min-w-0">

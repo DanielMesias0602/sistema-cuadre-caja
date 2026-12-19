@@ -1,46 +1,51 @@
-node_modules/
+# Secrets and credentials
 .env
 .env.*
 !.env.example
+CLAVES_OCI/
+**/CLAVES_OCI/
+*.pem
+*.key
+*.p12
+*.pfx
+*.json-key
+oci_api_key*
+config_oci
+*secret*
+*credential*
+
+# Dependencies and caches
+node_modules/
+__pycache__/
+*.py[cod]
+*.log
+venv/
+.venv/
+**/venv/
+**/.venv/
+
+# Internal prompts, notes, and reports
+PROMPT*
+PROMT*
+revision_*.txt
+REVISION_*.txt
+ocr-worker.service
+setup_oci.sh
+
+# Operating system and IDE
+.DS_Store
+Thumbs.db
+
+# Existing project-specific generated/local files
 dist/
 build/
 coverage/
-*.log
-.DS_Store
-Thumbs.db
 tmp/
 database/backup_pre_auditoria.dump
 database/backups/
-
-__pycache__/
 *.bak
-revision_*.txt
-REVISION_*.txt
 
-# Credenciales y llaves privadas OCI
-CLAVES_OCI/
-**/*.key
-**/*.pem
-**/oci_api_key*
-**/config_oci
-# Entornos virtuales y archivos locales
-**/.venv/
-**/venv/
-**/__pycache__/
-**/*.pyc
-
-# Credenciales OCI
-CLAVES_OCI/
-**/CLAVES_OCI/
-**/*.key
-**/*.pem
-**/*.p12
-**/*.pfx
-**/oci_api_key*
-**/config_oci
-.env
-.env.*
-!.env.example
-
-# Archivo accidental local
-/tatus --short
+# Local request bodies contain credentials
+body-real.json
+*body*real*.json
+backend/body*.json

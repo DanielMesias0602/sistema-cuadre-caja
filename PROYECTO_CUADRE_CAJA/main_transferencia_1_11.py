@@ -1,7 +1,12 @@
 import json
 import re
 import sys
+import unicodedata
+from datetime import date as datetime_date
 from paddleocr import PaddleOCR
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 
 # ============================================================
 # NUEVO: SINGLETON PADDLE OCR (Mantiene el modelo en RAM)
@@ -107,23 +112,271 @@ def detect_transfer_status(lines):
     return None
 
 def extract_amount(lines):
-    texto_completo = '\n'.join(lines)
-    patrones = [
-        r'PEN\s*([\d]{1,3}(?:[.,]\d{3})*[.,]\d{2})',
-        r'Monto[\s\S]{0,30}?(?:S/\s*)?([\d]{1,3}(?:[.,]\d{3})*[.,]\d{2})',
-        r'Importe[\s\S]{0,30}?(?:S/\s*)?([\d]{1,3}(?:[.,]\d{3})*[.,]\d{2})',
-        r'Total[\s\S]{0,30}?(?:S/\s*)?([\d]{1,3}(?:[.,]\d{3})*[.,]\d{2})',
-        r'S/\s*([\d]{1,3}(?:[.,]\d{3})*[.,]\d{2})',
-        r's/\s*([\d]{1,3}(?:[.,]\d{3})*[.,]\d{2})',
-        r'S/\s*([\d]{1,6})(?!\d)',
-        r's/\s*([\d]{1,6})(?!\d)',
+    corregir_ceros_ocr = lambda texto: re.sub(
+        r'(?<=\d)[Oo](?=\d|[.,]\d|\b)',
+        '0',
+        str(texto)
+    )
+    normalizar_linea = lambda texto: ''.join(
+        caracter
+        for caracter in unicodedata.normalize('NFD', texto.lower())
+        if unicodedata.category(caracter) != 'Mn'
+    )
+    lineas_limpias = [corregir_ceros_ocr(linea) for linea in lines]
+    lineas_normalizadas = [normalizar_linea(linea) for linea in lineas_limpias]
+    texto_completo = '\n'.join(lineas_limpias)
+    palabras_promocionales = (
+        'impulsa', 'proyecto', 'credito', 'hasta', 'iracreditos',
+        'tusproyecto'
+    )
+    indices_promocionales = [
+        indice
+        for indice, linea in enumerate(lineas_normalizadas)
+        if any(palabra in linea for palabra in palabras_promocionales)
     ]
-    for patron in patrones:
+    etiquetas_secundarias = re.compile(
+        r'\b(?:cuotas?|monto\s+aprox(?:imado)?|comision|'
+        r'mas\s+en\s+yape|impulsa|proyecto|credito|hasta|'
+        r'iracreditos|tusproyecto)\b',
+        re.IGNORECASE
+    )
+    etiquetas_transaccion = (
+        'yapeaste', 'importe enviado', 'transferiste', 'enviaste',
+        'deposito', 'depositaste', 'monto'
+    )
+    patron_numero = (
+        r'(?P<monto>\d{1,3}(?:[.,]\d{3})+[.,]\d{2}|'
+        r'\d+[.,]\d{2}|\d+)'
+    )
+    patron_prefijo = re.compile(
+        r'(?<![A-Z])(?:PEN|[$S]\s*/?)\s*'
+        + patron_numero
+        + r'(?![\d/.,])',
+        re.IGNORECASE
+    )
+    patron_decimal = re.compile(
+        r'(?<![\d/.,])'
+        r'(?P<monto>\d{1,3}(?:[.,]\d{3})+[.,]\d{2}|'
+        r'\d+[.,]\d{2})'
+        r'(?![\d/.,])'
+    )
+    patron_fecha = re.compile(
+        r'(?<!\d)\d{1,2}\s*[/.-]\s*\d{1,2}'
+        r'(?:\s*[/.-]\s*\d{2,4})?(?!\d)'
+    )
+
+    def es_monto_secundario(indice, inicio):
+        texto_actual_previo = lineas_normalizadas[indice][:inicio]
+        coincidencia_secundaria = etiquetas_secundarias.search(texto_actual_previo)
+        if coincidencia_secundaria:
+            etiqueta_transaccion_despues = re.search(
+                r'\b(?:yapeaste|importe\s+enviado|transferiste|enviaste|'
+                r'deposito|depositaste|total|monto(?!\s+aprox))\b',
+                texto_actual_previo[coincidencia_secundaria.end():]
+            )
+            if not etiqueta_transaccion_despues:
+                return True
+
+        inicio_contexto = max(0, indice - 2)
+        for indice_previo in range(indice - 1, inicio_contexto - 1, -1):
+            texto_previo = lineas_normalizadas[indice_previo]
+            if not texto_previo.strip():
+                continue
+            if etiquetas_secundarias.search(texto_previo):
+                contexto_posterior = ' '.join(
+                    lineas_normalizadas[indice_previo + 1:indice + 1]
+                )
+                if not re.search(
+                    r'\b(?:yapeaste|importe\s+enviado|transferiste|enviaste|'
+                    r'deposito|depositaste|total|monto(?!\s+aprox))\b',
+                    contexto_posterior
+                ):
+                    return True
+                break
+            if re.search(r'\d', texto_previo):
+                break
+        return False
+
+    # Capa 1: conservar la prioridad de los montos identificados por moneda.
+    candidatos_con_prefijo = []
+    for indice, linea in enumerate(lineas_limpias):
+        for match in patron_prefijo.finditer(linea):
+            if es_monto_secundario(indice, match.start()):
+                continue
+            monto = parse_money(match.group('monto'))
+            if monto is not None:
+                contexto = ' '.join(
+                    lineas_normalizadas[max(0, indice - 2):indice + 1]
+                )
+                candidatos_con_prefijo.append({
+                    'monto': monto,
+                    'yapeaste': 'yapeaste' in contexto,
+                    'deposito': (
+                        'deposito' in contexto or 'depositaste' in contexto
+                    ),
+                })
+
+    candidato_yapeaste = next(
+        (candidato for candidato in candidatos_con_prefijo if candidato['yapeaste']),
+        None
+    )
+    if candidato_yapeaste:
+        return candidato_yapeaste['monto'], 'PEN'
+
+    candidato_deposito = next(
+        (candidato for candidato in candidatos_con_prefijo if candidato['deposito']),
+        None
+    )
+    if candidato_deposito:
+        return candidato_deposito['monto'], 'PEN'
+
+    if candidatos_con_prefijo:
+        return candidatos_con_prefijo[0]['monto'], 'PEN'
+
+    # Capa 2: preservar la selección contextual y los respaldos por etiqueta.
+    candidatos_contextuales = []
+    for indice, linea in enumerate(lineas_limpias):
+        linea_normalizada = lineas_normalizadas[indice]
+        fechas = [match.span() for match in patron_fecha.finditer(linea_normalizada)]
+        for match in patron_decimal.finditer(linea):
+            if any(
+                inicio_fecha <= match.start() < fin_fecha
+                or inicio_fecha < match.end() <= fin_fecha
+                for inicio_fecha, fin_fecha in fechas
+            ):
+                continue
+            if es_monto_secundario(indice, match.start()):
+                continue
+
+            monto = parse_money(match.group('monto'))
+            if monto is None:
+                continue
+
+            contexto = ' '.join(
+                lineas_normalizadas[max(0, indice - 2):indice + 1]
+            )
+            tiene_etiqueta_transaccion = any(
+                etiqueta in contexto for etiqueta in etiquetas_transaccion
+            )
+            if re.search(r'\bmonto\b\s+aprox', contexto):
+                tiene_etiqueta_transaccion = False
+
+            candidatos_contextuales.append({
+                'monto': monto,
+                'transaccional': tiene_etiqueta_transaccion,
+                'yapeaste': 'yapeaste' in contexto,
+                'deposito': (
+                    'deposito' in contexto or 'depositaste' in contexto
+                ),
+            })
+
+    candidato_yapeaste = next(
+        (candidato for candidato in candidatos_contextuales if candidato['yapeaste']),
+        None
+    )
+    if candidato_yapeaste:
+        return candidato_yapeaste['monto'], 'PEN'
+
+    candidato_deposito = next(
+        (candidato for candidato in candidatos_contextuales if candidato['deposito']),
+        None
+    )
+    if candidato_deposito:
+        return candidato_deposito['monto'], 'PEN'
+
+    candidato_transaccion = next(
+        (
+            candidato for candidato in candidatos_contextuales
+            if candidato['transaccional']
+        ),
+        None
+    )
+    if candidato_transaccion:
+        return candidato_transaccion['monto'], 'PEN'
+
+    # Mantener los patrones históricos de Monto, Importe y Total.
+    patrones_etiquetados = (
+        r'Monto[\s\S]{0,30}?(?:S/\s*)?'
+        r'([\d]{1,3}(?:[.,]\d{3})*[.,]\d{2}|[\d]+\.\d{2})',
+        r'Importe[\s\S]{0,30}?(?:S/\s*)?'
+        r'([\d]{1,3}(?:[.,]\d{3})*[.,]\d{2}|[\d]+\.\d{2})',
+        r'Total[\s\S]{0,30}?(?:S/\s*)?'
+        r'([\d]{1,3}(?:[.,]\d{3})*[.,]\d{2}|[\d]+\.\d{2})',
+    )
+    for patron in patrones_etiquetados:
+        for match in re.finditer(patron, texto_completo, re.IGNORECASE):
+            inicio_contexto = max(0, match.start() - 40)
+            contexto = normalizar_linea(texto_completo[inicio_contexto:match.start()])
+            monto_contexto = normalizar_linea(
+                texto_completo[match.start():match.end()]
+            )
+            if etiquetas_secundarias.search(contexto) or etiquetas_secundarias.search(monto_contexto):
+                continue
+            monto = parse_money(match.group(1))
+            if monto is not None:
+                return monto, 'PEN'
+
+    # Capa 3: elegir el mayor decimal que no sea fecha ni monto secundario.
+    candidatos_decimales = []
+    for indice, linea in enumerate(lineas_limpias):
+        linea_normalizada = lineas_normalizadas[indice]
+        fechas = [match.span() for match in patron_fecha.finditer(linea_normalizada)]
+        siguiente_linea_promocional = next(
+            (
+                posicion for posicion in indices_promocionales
+                if posicion >= indice
+            ),
+            None
+        )
+        tiene_etiqueta_importe = bool(
+            re.search(
+                r'\b(?:monto(?!\s+aprox)|importe|total|yapeaste|'
+                r'importe\s+enviado|transferiste|enviaste|deposito|'
+                r'depositaste)\b',
+                linea_normalizada
+            )
+        )
+        linea_promocional = (
+            any(palabra in linea_normalizada for palabra in palabras_promocionales)
+            or (
+                siguiente_linea_promocional is not None
+                and siguiente_linea_promocional - indice <= 1
+                and not tiene_etiqueta_importe
+            )
+        )
+        if linea_promocional:
+            continue
+
+        for match in patron_decimal.finditer(linea):
+            if any(
+                inicio_fecha <= match.start() < fin_fecha
+                or inicio_fecha < match.end() <= fin_fecha
+                for inicio_fecha, fin_fecha in fechas
+            ):
+                continue
+            if es_monto_secundario(indice, match.start()):
+                continue
+            monto = parse_money(match.group('monto'))
+            if monto is not None:
+                candidatos_decimales.append(monto)
+
+    if candidatos_decimales:
+        return max(candidatos_decimales), 'PEN'
+
+    # Conservar el respaldo histórico de moneda; solo aceptar enteros con divisa.
+    patrones_monedas_legacy = (
+        r'PEN\s*([\d]{1,6})(?![\d/.,])',
+        r'[$S]\s*/?\s*([\d]{1,6})(?![\d/.,])',
+    )
+    for patron in patrones_monedas_legacy:
         match = re.search(patron, texto_completo, re.IGNORECASE)
-        if match:
-            amount = parse_money(match.group(1))
-            if amount is not None:
-                return amount, 'PEN'
+        if match and not etiquetas_secundarias.search(
+            normalizar_linea(texto_completo[max(0, match.start() - 40):match.start()])
+        ):
+            monto = parse_money(match.group(1))
+            if monto is not None:
+                return monto, 'PEN'
+
     return None, None
 
 # ============================================================
@@ -159,44 +412,144 @@ def extract_client_datetime(lines):
     months = {
         'ene': '01', 'feb': '02', 'mar': '03', 'abr': '04',
         'may': '05', 'jun': '06', 'jul': '07', 'ago': '08',
-        'sep': '09', 'set': '09', 'oct': '10', 'nov': '11', 'dic': '12',
+        'sep': '09', 'sept': '09', 'set': '09', 'oct': '10', 'nov': '11', 'dic': '12',
         'enero': '01', 'febrero': '02', 'marzo': '03', 'abril': '04',
         'mayo': '05', 'junio': '06', 'julio': '07', 'agosto': '08',
         'septiembre': '09', 'setiembre': '09', 'octubre': '10',
         'noviembre': '11', 'diciembre': '12'
     }
-    texto_unido = ' '.join(lines)
+    texto_unido = ' '.join(str(line) for line in lines)
 
-    # 1. Formato numérico: 20/10/2026 17:39:59
-    patron_numerico = re.compile(r'(\d{2}/\d{2}/\d{4})\s+(\d{1,2}:\d{2}(?::\d{2})?)', re.IGNORECASE)
-    match_num = patron_numerico.search(texto_unido)
-    if match_num:
-        return match_num.group(1), match_num.group(2)
+    texto_normalizado = unicodedata.normalize('NFD', texto_unido)
+    texto_normalizado = ''.join(
+        caracter for caracter in texto_normalizado
+        if unicodedata.category(caracter) != 'Mn'
+    ).lower()
+    texto_normalizado = texto_normalizado.replace('0ctubre', 'octubre')
 
-    # 2. Formato textual: 17 Oct 2026 03:34 PM
-    patron_ampm = re.compile(
-        r'(\d{1,2})\s+(?:de\s+)?([a-zÐ“ÐŽÐ“Â©Ð“Ó¯Ð“Ñ–Ð“Ó™Ð“Ò±]{3,10})\.?\s*(?:de\s+)?(\d{4}).*?(\d{1,2}):(\d{2})\s*(a\.?\s*m\.?|p\.?\s*m\.?)',
+    meses_regex = '|'.join(
+        re.escape(mes)
+        for mes in sorted(months, key=len, reverse=True)
+    )
+    patron_fecha_numerica = re.compile(
+        r'(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4})'
+    )
+    patron_fecha_textual = re.compile(
+        rf'(?<!\d)(\d{{1,2}})\s*(?:de\s*)?({meses_regex})\.?\s*(?:de\s*)?(\d{{4}})'
+    )
+    patron_hora = re.compile(
+        r'(\d{1,2}):(\d{2})(?::(\d{2}))?\s*'
+        r'(a\.?\s*m\.?|p\.?\s*m\.?|am|pm)?',
         re.IGNORECASE
     )
-    patron_24h = re.compile(
-        r'(\d{1,2})\s+(?:de\s+)?([a-zÐ“ÐŽÐ“Â©Ð“Ó¯Ð“Ñ–Ð“Ó™Ð“Ò±]{3,10})\.?\s*(?:de\s+)?(\d{4})[,\s]*(\d{1,2}):(\d{2})\s*(?:h|hrs)',
+    etiqueta_fecha_operacion = re.compile(
+        r'fecha\s+(?:de\s+)?operaci[o0]n\s*:?',
         re.IGNORECASE
     )
-    for patron in [patron_ampm, patron_24h]:
-        match = patron.search(texto_unido)
-        if match:
-            month_name = match.group(2).lower()
-            if month_name not in months: continue
-            day = match.group(1).zfill(2)
-            year = match.group(3)
-            hour = int(match.group(4))
-            minute = match.group(5)
-            if patron == patron_ampm:
-                period = match.group(6).lower()
-                if period.startswith('p') and hour < 12: hour += 12
-                if period.startswith('a') and hour == 12: hour = 0
-            month = months[month_name]
-            return (f'{day}/{month}/{year}', f'{hour:02d}:{minute}')
+    meses_completos_regex = '|'.join(
+        re.escape(mes)
+        for mes in sorted(
+            ('enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+             'julio', 'agosto', 'septiembre', 'setiembre', 'octubre',
+             'noviembre', 'diciembre'),
+            key=len,
+            reverse=True
+        )
+    )
+    patron_fecha_fragmentada = re.compile(
+        rf'^(\d{{1,2}})(?:de)?({meses_completos_regex})(?:de)?(\d{{4}})?'
+    )
+
+    def extraer_hora(segmento):
+        match_hora = patron_hora.search(segmento)
+        if not match_hora:
+            return None
+
+        hora = int(match_hora.group(1))
+        minuto = int(match_hora.group(2))
+        segundos = match_hora.group(3)
+        sufijo = (match_hora.group(4) or '').replace('.', '').replace(' ', '')
+        if minuto > 59 or (segundos is not None and int(segundos) > 59):
+            return None
+        if sufijo:
+            if hora < 1 or hora > 12:
+                return None
+            hora = (hora % 12) + (12 if sufijo.startswith('p') else 0)
+        elif hora > 23:
+            return None
+        formato_hora = f'{hora:02d}:{minuto:02d}'
+        if segundos is not None:
+            formato_hora += f':{int(segundos):02d}'
+        return formato_hora
+
+    for indice, linea in enumerate(lines):
+        linea_normalizada = unicodedata.normalize('NFD', str(linea))
+        linea_normalizada = ''.join(
+            caracter for caracter in linea_normalizada
+            if unicodedata.category(caracter) != 'Mn'
+        ).lower()
+        etiqueta = etiqueta_fecha_operacion.search(linea_normalizada)
+        if not etiqueta:
+            continue
+
+        fragmentos = [linea_normalizada[etiqueta.end():]]
+        for siguiente in lines[indice + 1:indice + 4]:
+            fragmento = unicodedata.normalize('NFD', str(siguiente))
+            fragmento = ''.join(
+                caracter for caracter in fragmento
+                if unicodedata.category(caracter) != 'Mn'
+            ).lower()
+            if not re.fullmatch(r'[\d\s./-]+|[a-z\s.]+', fragmento):
+                break
+            if not fragmento.strip():
+                continue
+            fragmentos.append(fragmento)
+
+        fecha_compacta = re.sub(r'[^a-z0-9]', '', ''.join(fragmentos))
+        match_fecha = patron_fecha_fragmentada.match(fecha_compacta)
+        if not match_fecha:
+            continue
+
+        dia = int(match_fecha.group(1))
+        mes = int(months[match_fecha.group(2)])
+        anio = int(match_fecha.group(3) or datetime_date.today().year)
+        try:
+            fecha = datetime_date(anio, mes, dia)
+        except ValueError:
+            continue
+        return fecha.strftime('%d/%m/%Y'), extraer_hora(' '.join(fragmentos))
+
+    fechas = []
+    for patron, es_textual in (
+        (patron_fecha_numerica, False),
+        (patron_fecha_textual, True),
+    ):
+        for match in patron.finditer(texto_normalizado):
+            if es_textual:
+                dia_texto, mes_texto, anio_texto = match.groups()
+                mes_numero = int(months[mes_texto])
+            else:
+                dia_texto, mes_texto, anio_texto = match.groups()
+                mes_numero = int(mes_texto)
+
+            dia = int(dia_texto)
+            anio = int(anio_texto)
+            try:
+                datetime_date(anio, mes_numero, dia)
+            except ValueError:
+                continue
+            fechas.append((
+                match.start(),
+                match.end(),
+                f'{dia:02d}/{mes_numero:02d}/{anio}'
+            ))
+
+    for inicio, fin, fecha in sorted(fechas):
+        hora = extraer_hora(texto_normalizado[fin:fin + 60])
+        if not hora:
+            hora = extraer_hora(texto_normalizado[fin:])
+        return fecha, hora
+
     return None, None
 
 # ============================================================
@@ -204,72 +557,198 @@ def extract_client_datetime(lines):
 # ============================================================
 def extract_reference(lines):
     texto_completo = '\n'.join(lines)
-    basura = ['seguro', 'mensaje', 'responder', 'compartir', 'descargar', 'salir', 'oncorespaldo', 'tarjetas']
+    basura = {
+        'seguro', 'mensaje', 'responder', 'compartir', 'descargar', 'salir',
+        'oncorespaldo', 'tarjetas', 'inmediata', 'transferencia', 'yape'
+    }
+    tiempo_relativo = re.compile(
+        r'hace\s*(?:(?:\d+|un|una|unos|unas)\s*)?'
+        r'(?:minutos?|mins?|horas?|hrs?|d[ií]as?|dias?|'
+        r'momentos?|segundos?|segs?)\b',
+        re.IGNORECASE
+    )
+    numero_operacion = re.compile(
+        r'\b(?:n[uú]mero|nro\.?|n[°º])\s*(?:de\s*)?operaci[oó6]n\b|'
+        r'\boperaci[oó6]n\b',
+        re.IGNORECASE
+    )
+    numero_referencia = re.compile(r'(?<!\d)(\d(?:[\s.-]*\d){5,15})(?!\d)')
+    etiqueta = re.compile(
+        r'(?:n[uú]mero|numero|nro\.?|n[°º])\s*(?:de\s*)?'
+        r'(?:operaci[oó6]n|movimiento|transferencia)|'
+        r'c[oó]digo\s*(?:de\s*)?operaci[oó]n|'
+        r'referencia(?:\s*bancaria)?',
+        re.IGNORECASE
+    )
+    token = re.compile(r'(?<![A-Z0-9])([A-Z0-9-]{4,30})(?![A-Z0-9])', re.IGNORECASE)
+    fecha_textual = re.compile(
+        r'\d{1,2}\s*(?:de\s*)?(?:ene(?:ro)?|feb(?:rero)?|mar(?:zo)?|'
+        r'abr(?:il)?|may(?:o)?|jun(?:io)?|jul(?:io)?|ago(?:sto)?|'
+        r'sep(?:tiembre)?|set(?:iembre)?|oct(?:ubre)?|nov(?:iembre)?|'
+        r'dic(?:iembre)?)\.?\s*\d{4}',
+        re.IGNORECASE
+    )
+    fecha_numerica = re.compile(r'\d{1,2}[/-]\d{1,2}[/-]\d{2,4}')
 
-    patrones_etiqueta_primero = [
-        r'N[uú]mero\s+de\s+movimiento\s*:?\s*[\r\n]*\s*([A-Z0-9]{4,30})',
-        r'N[uú]mero\s+de\s+operaci[oó]n\s*:?\s*[\r\n]*\s*([A-Z0-9]{5,30})',
-        r'Nro\.\s*de\s*operaci[oó]n\s*:?\s*[\r\n]*\s*([A-Z0-9]{5,30})', 
-        r'N[r]?[o°]?[.,]?\s*de\s*operaci[oó]n\s*:?\s*[\r\n]*\s*([A-Z0-9]{5,30})',
-        r'C[oó]digo\s*de\s+operaci[oó]n\s*:?\s*[\r\n]*\s*([A-Z0-9]{5,30})',
-        r'Referencia\s*(?:bancaria)?\s*:?\s*[\r\n]*\s*([A-Z0-9]{5,30})',
-        r'Nro\.\s*transferencia\s*:?\s*[\r\n]*\s*([A-Z0-9]{5,30})',
-        r'Nro\.\s*operaci[oó]n\s*:?\s*[\r\n]*\s*([A-Z0-9]{5,30})',
-    ]
-    patrones_numero_primero = [
-        r'([A-Z0-9]{5,30})\s*\n?\s*N[uú]mero\s*de\s*operaci[oó]n',
-        r'([A-Z0-9]{5,30})\s*\n?\s*N[r]?[o°]?[.,]?\s*de\s*operaci[oó]n',
-        r'([A-Z0-9]{5,30})\s*\n?\s*C[oó]digo\s*de\s*operaci[oó]n',
-        r'([A-Z0-9]{5,30})\s*\n?\s*Referencia\s*(?:bancaria)?',
-        r'([A-Z0-9]{5,30})\s*\n?\s*Nro\.\s*transferencia',
-        r'([A-Z0-9]{5,30})\s*\n?\s*Nro\.\s*operaci[oó]n',
-    ]
+    def candidato_valido(value, longitud_minima=6):
+        value = value.strip().strip('.,:;')
+        compactado = re.sub(r'[^A-Z0-9]', '', value.upper())
+        valor_normalizado = value.lower().replace('0ctubre', 'octubre')
+        if tiempo_relativo.search(value):
+            return None
+        if len(compactado) < longitud_minima or len(compactado) > 30:
+            return None
+        if compactado.lower() in basura or not re.search(r'\d', compactado):
+            return None
+        if fecha_textual.search(valor_normalizado) or fecha_numerica.search(value):
+            return None
+        return value
 
-    for patron in patrones_etiqueta_primero + patrones_numero_primero:
-        match = re.search(patron, texto_completo, re.IGNORECASE)
-        if match:
-            ref = match.group(1).strip()
-            es_numero_movimiento = re.match(
-                r'N[uú]mero\s+de\s+movimiento',
-                match.group(0),
-                re.IGNORECASE
+    def normalizar_numero_operacion(value):
+        digitos = re.sub(r'\D', '', value)
+        while len(digitos) > 8 and digitos.startswith('0'):
+            digitos = digitos[1:]
+        return digitos
+
+    lineas = [str(line) for line in lines]
+
+    for indice, linea in enumerate(lineas):
+        for match_operacion in numero_operacion.finditer(linea):
+            fragmentos = []
+            texto_despues_etiqueta = linea[match_operacion.end():]
+            coincidencia_inline = re.match(
+                r'^\s*[:.-]?\s*((?:\d[\s.-]*){6,16})',
+                texto_despues_etiqueta
             )
-            longitud_minima = 4 if es_numero_movimiento else 6
-            if ref.lower() not in basura and len(ref) >= longitud_minima:
-                return ref
+            if coincidencia_inline:
+                fragmentos.append(coincidencia_inline.group(1))
 
-    for i, line in enumerate(lines):
-        lower = line.lower()
-        if 'operaci' in lower or 'referencia' in lower:
-            candidatos = []
-            if i + 1 < len(lines): candidatos.append(lines[i + 1])
-            if i > 0: candidatos.append(lines[i - 1])
-            if i + 2 < len(lines): candidatos.append(lines[i + 2])
-            if i > 1: candidatos.append(lines[i - 2])
+            for siguiente in lineas[indice + 1:indice + 5]:
+                valor = siguiente.strip()
+                if not re.fullmatch(r'[\d\s.-]+', valor) or not re.search(r'\d', valor):
+                    break
+                fragmentos.append(valor)
 
-            for p in candidatos:
-                match = re.search(r'\b([A-Z0-9]{6,30})\b', p.upper())
-                if match:
-                    ref = match.group(1)
-                    if ref.lower() not in basura and re.search(r'\d', ref):
-                        return ref
+            digitos_fragmentados = ''.join(
+                ''.join(re.findall(r'\d', fragmento))
+                for fragmento in fragmentos
+            )
+            if 8 <= len(digitos_fragmentados) <= 16:
+                return normalizar_numero_operacion(digitos_fragmentados)
+
+            candidatos = [texto_despues_etiqueta]
+            candidatos.extend(lineas[indice + 1:indice + 3])
+            candidatos.append(linea[:match_operacion.start()])
+            for valor in candidatos:
+                match_numero = numero_referencia.search(valor)
+                if match_numero:
+                    return normalizar_numero_operacion(match_numero.group(1))
+
+    for tipo_etiqueta in ('transferencia', 'movimiento', 'operacion', 'referencia', 'codigo'):
+        for indice, linea in enumerate(lineas):
+            match_etiqueta = etiqueta.search(linea)
+            if not match_etiqueta:
+                continue
+            etiqueta_detectada = match_etiqueta.group(0).lower()
+            if tipo_etiqueta == 'operacion' and 'operaci' not in etiqueta_detectada:
+                continue
+            if tipo_etiqueta == 'codigo' and 'código' not in etiqueta_detectada and 'codigo' not in etiqueta_detectada:
+                continue
+            if tipo_etiqueta == 'referencia' and 'referencia' not in etiqueta_detectada:
+                continue
+            if tipo_etiqueta in ('transferencia', 'movimiento') and tipo_etiqueta not in etiqueta_detectada:
+                continue
+
+            candidatos = [linea[match_etiqueta.end():]]
+            candidatos.extend(lineas[indice + 1:indice + 3])
+            candidatos.extend(reversed(lineas[max(0, indice - 2):indice]))
+            longitud_minima = 4 if tipo_etiqueta == 'movimiento' else 6
+            for valor in candidatos:
+                match_token = token.search(valor)
+                if match_token:
+                    referencia = candidato_valido(match_token.group(1), longitud_minima)
+                    if referencia:
+                        return referencia
+
+    for linea in lineas:
+        linea_normalizada = linea.lower().replace('0ctubre', 'octubre')
+        if fecha_textual.search(linea_normalizada) or fecha_numerica.search(linea):
+            continue
+        for match_token in token.finditer(linea):
+            referencia = candidato_valido(match_token.group(1))
+            if referencia:
+                return referencia
     return None
 
 # ============================================================
 # DESTINATARIO (NUEVAS FUNCIONES PARA NUEVOS FORMATOS)
 # ============================================================
 def extract_recipient_interbank(lines):
-    texto_completo = '\n'.join(lines)
-    match = re.search(r'Beneficiario\(s\):\s*([\s\S]+?)(?=Moneda y monto|Comisi[oó]n|$)', texto_completo, re.IGNORECASE)
-    if match:
-        return normalize_text(match.group(1))
+    def compactar_etiqueta(value):
+        normalizado = unicodedata.normalize('NFD', str(value))
+        sin_acentos = ''.join(
+            caracter for caracter in normalizado
+            if unicodedata.category(caracter) != 'Mn'
+        )
+        return re.sub(r'[^a-z0-9]', '', sin_acentos.lower())
+
+    etiquetas_parada = ('monedaymonto', 'comision', 'itf', 'cci')
+    for indice, linea in enumerate(lines):
+        match = re.search(r'beneficiario\s*(?:\(s\))?\s*:?\s*(.*)', str(linea), re.IGNORECASE)
+        if not match:
+            continue
+
+        partes = []
+        valor_inicial = normalize_text(match.group(1))
+        if valor_inicial:
+            partes.append(valor_inicial)
+
+        for siguiente in lines[indice + 1:indice + 8]:
+            valor = normalize_text(siguiente)
+            compactado = compactar_etiqueta(valor)
+            if any(compactado.startswith(etiqueta) for etiqueta in etiquetas_parada):
+                break
+            if valor:
+                partes.append(valor)
+
+        destinatario = limpiar_destinatario('\n'.join(partes))
+        if destinatario:
+            return destinatario
     return None
 
 def extract_recipient_bcp(lines):
-    texto_completo = '\n'.join(lines)
-    match = re.search(r'Destinatario\s*([\s\S]+?)(?=Nro\. celular|Entidad|CCI|Tipo de moneda|$)', texto_completo, re.IGNORECASE)
-    if match:
-        return normalize_text(match.group(1))
+    etiquetas_inicio = re.compile(r'(?:enviado\s*a|destinatario)\s*:?', re.IGNORECASE)
+    etiquetas_parada = (
+        'cuenta', 'desde', 'moneda', 'nro. celular', 'entidad', 'cci',
+        'comision', 'fecha', 'tipo de transferencia', 'numero de operacion',
+        'nro. de operacion'
+    )
+
+    for indice, linea in enumerate(lines):
+        match = etiquetas_inicio.search(str(linea))
+        if not match:
+            continue
+
+        partes = []
+        valor_inicial = str(linea)[match.end():].strip()
+        if valor_inicial:
+            partes.append(valor_inicial)
+
+        for siguiente in lines[indice + 1:indice + 8]:
+            valor = normalize_text(siguiente)
+            compactado = re.sub(r'[^a-z0-9]', '', valor.lower())
+            if any(etiqueta.replace(' ', '') in compactado for etiqueta in etiquetas_parada):
+                break
+            if re.fullmatch(r'[\s*#.-]*\d[\d\s*#.-]*', valor):
+                break
+            if re.search(r'\d{4,}', valor):
+                break
+            if re.search(r'[a-zA-Z]{2,}', valor):
+                partes.append(valor)
+
+        destinatario = limpiar_destinatario(' '.join(partes))
+        if destinatario:
+            return destinatario
     return None
 
 def extract_recipient_plin(lines):
@@ -278,6 +757,63 @@ def extract_recipient_plin(lines):
     if match:
         return normalize_text(match.group(1))
     return None
+
+def limpiar_destinatario(value):
+    if not value:
+        return None
+
+    etiquetas_parada = re.compile(
+        r'\b(?:tipo\s+de\s+operaci[oó0]n[Tt]?|transferencia|transferi\w*|terceros|'
+        r'cuenta\s+de(?:\s+(?:origen|destino))?|comisi[oó]n|itf|motivo|'
+        r'n[uú]mero\s+de\s+operaci[oó0]n|nro\.?\s*(?:de\s*)?operaci[oó0]n|'
+        r'n[°º]\s*(?:de\s*)?operaci[oó0]n|fecha)\b',
+        re.IGNORECASE
+    )
+
+    lineas_validas = []
+    for linea in str(value).splitlines():
+        linea = normalize_text(linea)
+        if not linea:
+            continue
+
+        linea = re.sub(
+            r'^\s*(?:enviado\s+a|destinatario|beneficiario(?:\(s\))?)\s*:?\s*',
+            '',
+            linea,
+            flags=re.IGNORECASE
+        ).strip()
+        if not linea:
+            continue
+
+        etiqueta = etiquetas_parada.search(linea)
+        if etiqueta:
+            linea = linea[:etiqueta.start()].strip(' \t:;|-')
+        if not linea:
+            continue
+
+        normalizada = unicodedata.normalize('NFD', linea)
+        normalizada = ''.join(
+            caracter for caracter in normalizada
+            if unicodedata.category(caracter) != 'Mn'
+        ).lower()
+        if re.search(r'\b(moneda|soles|desde|cuenta)\b', normalizada):
+            continue
+        if re.fullmatch(
+            r'(?:bcp|bbva|interbank|scotiabank|banbif|plin|yape|'
+            r'banco de la nacion)',
+            normalizada
+        ):
+            continue
+        if not re.search(r'[a-z]', normalizada):
+            continue
+        if len(linea) > 80:
+            linea = linea[:80].rsplit(' ', 1)[0].strip()
+            if not linea:
+                continue
+        lineas_validas.append(linea)
+
+    resultado = normalize_text(' '.join(lineas_validas))
+    return resultado or None
 
 def extract_recipient_banco_nacion(lines):
     for i, line in enumerate(lines):
@@ -347,14 +883,87 @@ def extract_recipient(lines):
         if _es_etiqueta(t): return False
         return True
 
+    etiqueta_cuenta_destino = re.compile(
+        r'\bcuenta\s+(?:de\s+)?destino\b\s*:?',
+        re.IGNORECASE
+    )
+    etiquetas_fin_destinatario = re.compile(
+        r'\b(?:motivo|tipo\s+de\s+operaci[oó0]n|transferencia|'
+        r'n[uú]mero\s+de\s+operaci[oó0]n|nro\.?\s*(?:de\s*)?operaci[oó0]n|'
+        r'fecha(?:\s+de\s+operaci[oó0]n)?|comisi[oó]n|itf|bbva)\b|'
+        r'(?:^|\s)-',
+        re.IGNORECASE
+    )
+
+    for indice, linea in enumerate(lines):
+        etiqueta = etiqueta_cuenta_destino.search(str(linea))
+        if not etiqueta:
+            continue
+
+        fragmentos = []
+        linea_inicial = str(linea)[etiqueta.end():].strip()
+        siguientes = ([linea_inicial] if linea_inicial else []) + [
+            str(siguiente) for siguiente in lines[indice + 1:indice + 12]
+        ]
+        for fragmento in siguientes:
+            fragmento = normalize_text(fragmento)
+            if not fragmento:
+                continue
+
+            fin = etiquetas_fin_destinatario.search(fragmento)
+            if fin:
+                fragmento = fragmento[:fin.start()].strip(' \t:;,.|-')
+                if fragmento:
+                    fragmentos.append(fragmento)
+                break
+            if re.fullmatch(r'[-\s]*\d[\d\s.-]*', fragmento):
+                break
+            fragmentos.append(fragmento)
+
+        tokens_nombre = []
+        for fragmento in fragmentos:
+            tokens = fragmento.split()
+            for posicion, token_nombre in enumerate(tokens):
+                if (
+                    posicion == 0
+                    and tokens_nombre
+                    and token_nombre[:1].islower()
+                ):
+                    tokens_nombre[-1] += token_nombre
+                else:
+                    tokens_nombre.append(token_nombre)
+
+        candidato = ' '.join(tokens_nombre)
+        candidato = re.sub(
+            r'(?<=[a-záéíóúñ])(?=[A-ZÁÉÍÓÚÑ])',
+            ' ',
+            candidato
+        )
+        candidato = re.sub(r'\bSAC\b', 'S.A.C.', candidato, flags=re.IGNORECASE)
+        candidato = limpiar_destinatario(candidato)
+        if candidato:
+            return candidato
+
+    for line in lines:
+        candidato = limpiar_destinatario(line)
+        if not candidato:
+            continue
+        normalizado = unicodedata.normalize('NFD', candidato)
+        normalizado = ''.join(
+            caracter for caracter in normalizado
+            if unicodedata.category(caracter) != 'Mn'
+        ).lower()
+        if re.search(r'\b(distribuidora|ceramica|acabados)\b', normalizado):
+            return candidato
+
     for i, line in enumerate(lines):
         if 'enviado a' in line.lower():
             partes = []
             if i > 0:
-                c = normalize_text(lines[i - 1])
+                c = limpiar_destinatario(lines[i - 1])
                 if c and _es_nombre_valido(c): partes.append(c)
             if i + 1 < len(lines):
-                c = normalize_text(lines[i + 1])
+                c = limpiar_destinatario(lines[i + 1])
                 if c and _es_nombre_valido(c): partes.append(c)
             if partes: return ' '.join(partes)
 
@@ -362,7 +971,7 @@ def extract_recipient(lines):
         if line.lower().startswith('contacto'):
             partes = []
             for j in range(i + 1, min(i + 10, len(lines))):
-                c = normalize_text(lines[j])
+                c = limpiar_destinatario(lines[j])
                 if not c: continue
                 if partes and _es_etiqueta(c): break
                 if _es_etiqueta(c): continue
@@ -374,7 +983,10 @@ def extract_recipient(lines):
     for i, line in enumerate(lines):
         if 'destinatario' in line.lower() and ':' in line:
             partes = line.split(':', 1)
-            if len(partes) > 1 and partes[1].strip(): return partes[1].strip()
+            if len(partes) > 1:
+                candidato = limpiar_destinatario(partes[1])
+                if candidato and _es_nombre_valido(candidato):
+                    return candidato
     return None
 
 def extract_recipient_yape_fallback(lines):
@@ -400,6 +1012,28 @@ def extract_destination_account(lines):
     if es_extracto_bancario_empresa(lines): return None
 
     for i, line in enumerate(lines):
+        if not re.search(r'\bcci\s*destino\b', str(line), re.IGNORECASE):
+            continue
+
+        candidatos = [str(line)[re.search(r'\bcci\s*destino\b', str(line), re.IGNORECASE).end():]]
+        candidatos.extend(str(siguiente) for siguiente in lines[i + 1:i + 3])
+        for candidato in candidatos:
+            numeros = re.sub(r'\D', '', candidato)
+            match = re.search(r'\d{10,24}', numeros)
+            if match:
+                return match.group(0)
+
+    for i, line in enumerate(lines):
+        if re.search(r'\bcuenta\s+destino\b', str(line), re.IGNORECASE):
+            match = re.search(r'\bcuenta\s+destino\b\s*:?\s*(.*)', str(line), re.IGNORECASE)
+            candidatos = [match.group(1)] if match else []
+            candidatos.extend(str(siguiente) for siguiente in lines[i + 1:i + 2])
+            for candidato in candidatos:
+                valor = normalize_text(candidato)
+                if valor:
+                    return valor
+
+    for i, line in enumerate(lines):
         if '*' in line:
             numeros = re.findall(r'\d+', line)
             if not numeros and i + 1 < len(lines):
@@ -407,11 +1041,6 @@ def extract_destination_account(lines):
                 if re.fullmatch(r'\d{3,10}', s):
                     return f"{normalize_text(line)} {s}"
             return normalize_text(line)
-        if 'cuenta destino' in line.lower():
-            if ':' in line:
-                partes = line.split(':', 1)
-                if len(partes) > 1 and partes[1].strip(): return partes[1].strip()
-            if i + 1 < len(lines): return normalize_text(lines[i + 1])
     return None
 
 def extract_displayed_currency(lines):
@@ -503,6 +1132,80 @@ def es_voucher_culqi(lines):
     full_text = ' '.join(lines).lower()
     return 'culqi' in full_text or 'venta id' in full_text
 
+def extract_culqi_datetime(lines):
+    texto_completo = ' '.join(str(line) for line in lines)
+    sufijo_hora = r'(a\.?\s*m\.?|p\.?\s*m\.?|am|pm)?'
+    patrones_pegados = (
+        re.compile(
+            rf'(?<!\d)(\d{{1,2}})/(\d{{1,2}})/(\d{{4}})'
+            rf'(\d{{1,2}}):(\d{{2}})(?::(\d{{2}}))?\s*{sufijo_hora}',
+            re.IGNORECASE
+        ),
+        re.compile(
+            rf'(?<!\d)(\d{{1,2}})/(\d{{1,2}})/(\d{{2}})'
+            rf'(\d{{1,2}}):(\d{{2}})(?::(\d{{2}}))?\s*{sufijo_hora}',
+            re.IGNORECASE
+        ),
+    )
+
+    for patron in patrones_pegados:
+        match = patron.search(texto_completo)
+        if not match:
+            continue
+
+        dia, mes, anio, hora, minuto, segundos, sufijo = match.groups()
+        anio = int(anio)
+        if len(match.group(3)) == 2:
+            anio += 2000
+        try:
+            fecha = datetime_date(anio, int(mes), int(dia))
+        except ValueError:
+            continue
+
+        hora = int(hora)
+        minuto = int(minuto)
+        if hora > 23 or minuto > 59 or (segundos is not None and int(segundos) > 59):
+            continue
+
+        hora_formateada = f'{hora:02d}:{minuto:02d}'
+        if segundos is not None:
+            hora_formateada += f':{int(segundos):02d}'
+        if sufijo:
+            sufijo = sufijo.replace('.', '').replace(' ', '').upper()
+            hora_formateada += f' {sufijo}'
+        return fecha.strftime('%d/%m/%Y'), hora_formateada
+
+    patron_separado = re.compile(
+        rf'(?<!\d)(\d{{1,2}})/(\d{{1,2}})/(\d{{2,4}})\s+'
+        rf'(\d{{1,2}}):(\d{{2}})(?::(\d{{2}}))?\s*{sufijo_hora}',
+        re.IGNORECASE
+    )
+    match = patron_separado.search(texto_completo)
+    if not match:
+        return None, None
+
+    dia, mes, anio, hora, minuto, segundos, sufijo = match.groups()
+    anio = int(anio)
+    if len(match.group(3)) == 2:
+        anio += 2000
+    try:
+        fecha = datetime_date(anio, int(mes), int(dia))
+    except ValueError:
+        return None, None
+
+    hora = int(hora)
+    minuto = int(minuto)
+    if hora > 23 or minuto > 59 or (segundos is not None and int(segundos) > 59):
+        return None, None
+
+    hora_formateada = f'{hora:02d}:{minuto:02d}'
+    if segundos is not None:
+        hora_formateada += f':{int(segundos):02d}'
+    if sufijo:
+        sufijo = sufijo.replace('.', '').replace(' ', '').upper()
+        hora_formateada += f' {sufijo}'
+    return fecha.strftime('%d/%m/%Y'), hora_formateada
+
 def extract_culqi_data(lines):
     texto_completo = '\n'.join(lines)
     data = {
@@ -516,21 +1219,226 @@ def extract_culqi_data(lines):
         'requiere_revision': True, 'requiere_confirmacion': True
     }
 
-    match_monto = re.search(r'Total\s*:?\s*S/\s*([\d.,]+)', texto_completo, re.IGNORECASE)
-    if match_monto: data['monto'] = parse_money(match_monto.group(1))
+    patron_etiqueta_total = re.compile(
+        r'^\s*Tota[l1i]\b(?:\s*:\s*|\s+|$)(.*)$',
+        re.IGNORECASE
+    )
+    patron_monto_total = re.compile(
+        r'^\s*(?:S\s*/\s*:?\s*)?'
+        r'([\d]{1,3}(?:[.,]\d{3})*[.,]\d{2})(?!\d)',
+        re.IGNORECASE
+    )
+    for indice, linea in enumerate(lines):
+        etiqueta_total = patron_etiqueta_total.match(str(linea))
+        if not etiqueta_total:
+            continue
+
+        texto_monto = etiqueta_total.group(1)
+        match_monto = patron_monto_total.match(texto_monto)
+        if not match_monto and not texto_monto.strip() and indice + 1 < len(lines):
+            match_monto = patron_monto_total.match(str(lines[indice + 1]))
+        if match_monto:
+            data['monto'] = parse_money(match_monto.group(1))
+            if data['monto'] is not None:
+                break
 
     match_ref = re.search(r'VENTA\s*ID\s*:?\s*(\d+)', texto_completo, re.IGNORECASE)
     if match_ref:
         data['referencia_bancaria'] = match_ref.group(1)
         data['referencia_bancaria_normalizada'] = normalize_reference(match_ref.group(1))
 
-    match_fecha_hora = re.search(r'(\d{2}/\d{2}/\d{2,4})\s+(\d{1,2}:\d{2}\s*(?:AM|PM|am|pm)?)', texto_completo)
-    if match_fecha_hora:
-        data['fecha_operacion'] = match_fecha_hora.group(1)
-        data['hora_operacion'] = match_fecha_hora.group(2).upper()
+    fecha, hora = extract_culqi_datetime(lines)
+    if fecha: data['fecha_operacion'] = fecha
+    if hora: data['hora_operacion'] = hora
     return data
 
-def extract_transfer_data(lines):
+def extract_deposit_amounts(lines, cantidad_depositos=1):
+    try:
+        cantidad = int(cantidad_depositos)
+    except (TypeError, ValueError):
+        cantidad = 1
+    if cantidad < 1:
+        cantidad = 1
+
+    lineas_limpias = [
+        re.sub(r'(?<=\d)[Oo](?=\d|[.,]\d|\b)', '0', str(line))
+        for line in lines
+    ]
+    normalizar_linea = lambda texto: ''.join(
+        caracter
+        for caracter in unicodedata.normalize('NFD', texto.lower())
+        if unicodedata.category(caracter) != 'Mn'
+    )
+    lineas_normalizadas = [normalizar_linea(linea) for linea in lineas_limpias]
+    texto_normalizado = ' '.join(lineas_normalizadas)
+    if not any(
+        etiqueta in texto_normalizado
+        for etiqueta in ('agente bcp', 'deposito', 'monto recibido')
+    ):
+        return []
+
+    texto_completo = '\n'.join(lineas_limpias).replace('、', ',').replace('，', ',')
+    patron_etiqueta_monto = re.compile(
+        r'\bM?ONTO\s*RECIBIDO\b',
+        re.IGNORECASE
+    )
+    etiquetas_monto = list(patron_etiqueta_monto.finditer(texto_completo))
+    montos_recibidos = []
+    for indice, etiqueta in enumerate(etiquetas_monto):
+        fin_segmento = (
+            etiquetas_monto[indice + 1].start()
+            if indice + 1 < len(etiquetas_monto)
+            else len(texto_completo)
+        )
+        segmento = texto_completo[etiqueta.end():fin_segmento]
+        coincidencia_monto = re.search(
+            r'S\s*/\s*[,\.\s]*'
+            r'(?P<monto>\d[\d.,]*\d)',
+            segmento,
+            re.IGNORECASE
+        )
+        if not coincidencia_monto:
+            continue
+
+        texto_monto = re.sub(
+            r'(?<=\d)[.,](?=\d{3}(?:[.,]|$))',
+            '',
+            coincidencia_monto.group('monto'),
+        )
+        monto = parse_money(texto_monto)
+        if monto is not None and monto > 0:
+            montos_recibidos.append(monto)
+
+    if montos_recibidos:
+        referencias = re.findall(
+            r'NO\.?\s*OPE\s*:?\s*(\d+)',
+            texto_completo,
+            re.IGNORECASE
+        )
+        fechas_horas = re.findall(
+            r'FECHA\s*:?\s*(\d{2}/\d{2}/\d{2,4})\s*'
+            r'HORA\s*:?\s*(\d{2}:\d{2}(?::\d{2})?)',
+            texto_completo,
+            re.IGNORECASE
+        )
+        depositos = []
+        for indice, monto in enumerate(montos_recibidos[:cantidad]):
+            referencia = (
+                referencias[indice]
+                if indice < len(referencias)
+                else None
+            )
+            fecha_operacion, hora_operacion = (
+                fechas_horas[indice]
+                if indice < len(fechas_horas)
+                else (None, None)
+            )
+            depositos.append({
+                'monto': monto,
+                'referencia_bancaria': referencia,
+                'referencia': referencia,
+                'operacion': referencia,
+                'fecha_operacion': fecha_operacion,
+                'hora_operacion': hora_operacion,
+            })
+        return depositos
+
+    patron_monto = re.compile(
+        r'(?<![\d/.,])'
+        r'(?P<monto>\d{1,3}(?:[.,]\d{3})+[.,]\d{2}|'
+        r'\d+[.,]\d{2}|\d+)'
+        r'(?![\d/.,])'
+    )
+    patron_moneda = re.compile(
+        r'(?<![A-Z])(?:PEN|S\s*/?)\s*'
+        r'(?P<monto>\d{1,3}(?:[.,]\d{3})+[.,]\d{2}|'
+        r'\d+[.,]\d{2}|\d+)'
+        r'(?![\d/.,])',
+        re.IGNORECASE
+    )
+    encontrados = []
+    posiciones = set()
+
+    def agregar_monto(indice, texto, requiere_moneda=False, desplazamiento=0):
+        patron = patron_moneda if requiere_moneda else patron_monto
+        agregados = 0
+        for match in patron.finditer(texto):
+            monto = parse_money(match.group('monto'))
+            if monto is None or monto <= 0:
+                continue
+            posicion = (indice, match.start() + desplazamiento)
+            if posicion in posiciones:
+                continue
+            posiciones.add(posicion)
+            encontrados.append({
+                'monto': monto,
+                'indice_linea': indice,
+            })
+            agregados += 1
+        return agregados > 0
+
+    indices_monto_recibido = [
+        indice
+        for indice, linea in enumerate(lineas_normalizadas)
+        if re.search(r'\bmonto\s+recibido\b', linea)
+    ]
+    for indice in indices_monto_recibido:
+        etiqueta = re.search(r'\bmonto\s+recibido\b', lineas_normalizadas[indice])
+        texto_despues = lineas_limpias[indice][etiqueta.end():]
+        if agregar_monto(
+            indice,
+            texto_despues,
+            requiere_moneda=True,
+            desplazamiento=etiqueta.end(),
+        ):
+            continue
+        if agregar_monto(
+            indice,
+            texto_despues,
+            desplazamiento=etiqueta.end(),
+        ):
+            continue
+        for indice_siguiente in range(indice + 1, min(indice + 3, len(lineas_limpias))):
+            if agregar_monto(indice_siguiente, lineas_limpias[indice_siguiente], requiere_moneda=True):
+                break
+            if (
+                re.search(r'(?:\bPEN\b|S\s*/?)\s*$', lineas_limpias[indice_siguiente], re.IGNORECASE)
+                and indice_siguiente + 1 < len(lineas_limpias)
+                and agregar_monto(
+                    indice_siguiente + 1,
+                    lineas_limpias[indice_siguiente + 1],
+                )
+            ):
+                break
+
+    if len(encontrados) < cantidad:
+        for indice, linea in enumerate(lineas_limpias):
+            agregar_monto(indice, linea, requiere_moneda=True)
+            if (
+                len(encontrados) < cantidad
+                and re.search(r'(?:\bPEN\b|S\s*/?)\s*$', linea, re.IGNORECASE)
+                and indice + 1 < len(lineas_limpias)
+            ):
+                agregar_monto(indice + 1, lineas_limpias[indice + 1])
+            if len(encontrados) >= cantidad:
+                break
+
+    depositos = []
+    for encontrado in encontrados[:cantidad]:
+        indice = encontrado['indice_linea']
+        inicio = max(0, indice - 4)
+        fin = min(len(lines), indice + 5)
+        operacion = extract_reference(lines[inicio:fin])
+        depositos.append({
+            'monto': encontrado['monto'],
+            'operacion': operacion,
+            'referencia': operacion,
+        })
+
+    return depositos
+
+
+def extract_transfer_data(lines, cantidad_depositos=1):
     if es_voucher_culqi(lines):
         return extract_culqi_data(lines)
 
@@ -554,6 +1462,30 @@ def extract_transfer_data(lines):
     if monto is not None: data['monto'] = monto
     if moneda is not None: data['moneda'] = moneda
 
+    texto_normalizado = ' '.join(
+        ''.join(
+            caracter
+            for caracter in unicodedata.normalize('NFD', str(line).lower())
+            if unicodedata.category(caracter) != 'Mn'
+        )
+        for line in lines
+    )
+    es_voucher_deposito = any(
+        etiqueta in texto_normalizado
+        for etiqueta in ('agente bcp', 'deposito', 'monto recibido')
+    )
+    depositos_detectados = extract_deposit_amounts(lines, cantidad_depositos)
+    if es_voucher_deposito:
+        data['depositos_detectados'] = depositos_detectados
+        data['montos_detectados'] = [
+            deposito['monto'] for deposito in depositos_detectados
+        ]
+        if depositos_detectados:
+            data['monto'] = round(
+                sum(deposito['monto'] for deposito in depositos_detectados),
+                2,
+            )
+
     fecha_cliente, hora_cliente = extract_client_datetime(lines)
     if fecha_cliente: data['fecha_operacion'] = fecha_cliente
     if hora_cliente: data['hora_operacion'] = hora_cliente
@@ -575,18 +1507,19 @@ def extract_transfer_data(lines):
     recipient = None
 
     if banco == 'INTERBANK':
-        recipient = extract_recipient_interbank(lines)
+        recipient = limpiar_destinatario(extract_recipient_interbank(lines))
     elif banco == 'BCP':
-        recipient = extract_recipient_bcp(lines)
+        recipient = limpiar_destinatario(extract_recipient_bcp(lines))
     elif banco == 'PLIN':
-        recipient = extract_recipient_plin(lines)
+        recipient = limpiar_destinatario(extract_recipient_plin(lines))
     elif banco == 'BANCO_NACION':
-        recipient = extract_recipient_banco_nacion(lines)
+        recipient = limpiar_destinatario(extract_recipient_banco_nacion(lines))
 
     # Fallbacks si el banco no lo detectó o falló su extractor específico
-    if not recipient: recipient = extract_recipient(lines)
-    if not recipient: recipient = extract_recipient_generic(lines)
-    if not recipient: recipient = extract_recipient_yape_fallback(lines)
+    if not recipient: recipient = limpiar_destinatario(extract_recipient_bcp(lines))
+    if not recipient: recipient = limpiar_destinatario(extract_recipient(lines))
+    if not recipient: recipient = limpiar_destinatario(extract_recipient_generic(lines))
+    if not recipient: recipient = limpiar_destinatario(extract_recipient_yape_fallback(lines))
 
     if recipient: data['destinatario'] = recipient
 

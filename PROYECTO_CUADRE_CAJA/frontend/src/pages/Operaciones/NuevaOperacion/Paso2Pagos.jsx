@@ -2,6 +2,28 @@ import { useState, useEffect } from 'react';
 import { Plus, ArrowLeft, ArrowRight, AlertCircle, CheckCircle, Receipt } from 'lucide-react';
 import PagoCard from './components/PagoCard';
 import api from '../../../lib/api';
+import { normalizarFechaISO } from '../../../utils/fecha';
+
+const valeTotalNoCuadra = (pago) => {
+  const monto = Number(pago.monto);
+  const montoEfectivo = Number(pago.monto_efectivo);
+  const montoVirtual = Number(pago.monto_virtual);
+  if (
+    !Number.isFinite(monto) ||
+    !Number.isFinite(montoEfectivo) ||
+    !Number.isFinite(montoVirtual) ||
+    monto <= 0 ||
+    montoEfectivo <= 0 ||
+    montoVirtual <= 0
+  ) {
+    return false;
+  }
+
+  const totalCentimos = Math.round((monto + Number.EPSILON) * 100);
+  const partesCentimos = Math.round((montoEfectivo + Number.EPSILON) * 100)
+    + Math.round((montoVirtual + Number.EPSILON) * 100);
+  return totalCentimos !== partesCentimos;
+};
 
 export function Paso2Pagos({ comprobante, pagosIniciales, onNext, onBack, onPagosChange }) {
   // FIX: si pagosIniciales es [] (array vacío), inicializar con un pago vacío
@@ -36,13 +58,171 @@ export function Paso2Pagos({ comprobante, pagosIniciales, onNext, onBack, onPago
     setPagos(prev => prev.map((p, i) => i === index ? updatedPago : p));
   };
 
+  const handlePrepararOcr = (index) => {
+    setPagos((prev) => {
+      const pagoActual = prev[index];
+      if (!pagoActual) return prev;
+
+      return prev.map((pago, pagoIndex) => (
+        pagoIndex === index
+        || (
+          pagoActual.grupo_depositos_id
+          && pago.grupo_depositos_id === pagoActual.grupo_depositos_id
+        )
+          ? {
+            ...pago,
+            monto: '',
+            referencia: '',
+            fecha_operacion: '',
+            fecha_operacion_editada: false,
+            campos_editados: {},
+            evidencia: null,
+          }
+          : pago
+      ));
+    });
+  };
+
+  const handleCantidadDepositosChange = (index, cantidadSeleccionada) => {
+    const cantidad = Number(cantidadSeleccionada);
+    if (!Number.isInteger(cantidad) || cantidad < 1) return;
+
+    setPagos((prev) => {
+      const pagoActual = prev[index];
+      if (!pagoActual) return prev;
+
+      const grupoId = pagoActual.grupo_depositos_id || `depositos-${pagoActual.id}`;
+      const indicesGrupo = prev.reduce((indices, pago, pagoIndex) => {
+        if (
+          pagoIndex === index
+          || pago.grupo_depositos_id === grupoId
+        ) {
+          indices.push(pagoIndex);
+        }
+        return indices;
+      }, []);
+      const inicioGrupo = Math.min(...indicesGrupo);
+      const grupoExistente = indicesGrupo.map((pagoIndex) => prev[pagoIndex]);
+      const pagoBase = grupoExistente[0] || pagoActual;
+      const nuevosPagos = Array.from({ length: cantidad }, (_, depositoIndex) => ({
+        ...(
+          grupoExistente[depositoIndex]
+          || {
+            ...pagoBase,
+            id: Date.now() + Math.random(),
+            monto: '',
+            referencia: '',
+            fecha_operacion: '',
+          }
+        ),
+        cantidad_depositos: cantidad,
+        grupo_depositos_id: grupoId,
+        grupo_depositos_index: depositoIndex,
+      }));
+      const indicesSet = new Set(indicesGrupo);
+      const pagosRestantes = prev.filter((_, pagoIndex) => !indicesSet.has(pagoIndex));
+
+      return [
+        ...pagosRestantes.slice(0, inicioGrupo),
+        ...nuevosPagos,
+        ...pagosRestantes.slice(inicioGrupo),
+      ];
+    });
+  };
+
+  const handleDepositosDetectados = ({ index, depositos, datosOCR, evidencia }) => {
+    setPagos((prev) => {
+      const pagoBase = prev[index];
+      if (!pagoBase) return prev;
+
+      const grupoId = pagoBase.grupo_depositos_id || `depositos-${pagoBase.id}`;
+      const indicesGrupo = prev.reduce((indices, pago, pagoIndex) => {
+        if (
+          pagoIndex === index
+          || pago.grupo_depositos_id === grupoId
+        ) {
+          indices.push(pagoIndex);
+        }
+        return indices;
+      }, []);
+      const inicioGrupo = Math.min(...indicesGrupo);
+      const grupoExistente = indicesGrupo.map((pagoIndex) => prev[pagoIndex]);
+      const cantidad = Math.max(
+        1,
+        Number.parseInt(pagoBase.cantidad_depositos, 10) || depositos.length
+      );
+      const nuevosPagos = Array.from({ length: cantidad }, (_, depositoIndex) => {
+        const pagoExistente = grupoExistente[depositoIndex] || pagoBase;
+        const deposito = depositos[depositoIndex];
+        const monto = Number(deposito?.monto);
+
+        return {
+          ...pagoExistente,
+          id: pagoExistente.id || Date.now() + Math.random(),
+          monto: Number.isFinite(monto) && monto > 0
+            ? monto.toFixed(2)
+            : pagoExistente.monto || '',
+          referencia: deposito?.referencia
+            || deposito?.operacion
+            || datosOCR?.referencia_bancaria
+            || pagoExistente.referencia
+            || '',
+          fecha_operacion: normalizarFechaISO(
+            deposito?.fecha_operacion
+              || datosOCR?.fecha_operacion
+              || pagoExistente.fecha_operacion
+              || ''
+          ),
+          fecha_operacion_editada: false,
+          beneficiario: pagoExistente.beneficiario || datosOCR?.destinatario || '',
+          cuenta_destino: pagoExistente.cuenta_destino || datosOCR?.cuenta_destino || '',
+          cantidad_depositos: cantidad,
+          grupo_depositos_id: grupoId,
+          grupo_depositos_index: depositoIndex,
+          evidencia: {
+            ...evidencia,
+            datosOCR: datosOCR || {},
+          },
+        };
+      });
+      const indicesSet = new Set(indicesGrupo);
+      const pagosRestantes = prev.filter((_, pagoIndex) => !indicesSet.has(pagoIndex));
+
+      return [
+        ...pagosRestantes.slice(0, inicioGrupo),
+        ...nuevosPagos,
+        ...pagosRestantes.slice(inicioGrupo),
+      ];
+    });
+  };
+
   const handleAgregarPago = () => {
     setPagos(prev => [...prev, inicialPagoVacio()]);
   };
 
   const handleEliminarPago = (index) => {
     if (pagos.length <= 1) return;
-    setPagos(prev => prev.filter((_, i) => i !== index));
+    setPagos((prev) => {
+      const pagoEliminado = prev[index];
+      const pagosRestantes = prev.filter((_, pagoIndex) => pagoIndex !== index);
+      if (!pagoEliminado?.grupo_depositos_id) return pagosRestantes;
+
+      const indicesGrupo = pagosRestantes.reduce((indices, pago, pagoIndex) => {
+        if (pago.grupo_depositos_id === pagoEliminado.grupo_depositos_id) {
+          indices.push(pagoIndex);
+        }
+        return indices;
+      }, []);
+      return pagosRestantes.map((pago, pagoIndex) => (
+        pago.grupo_depositos_id === pagoEliminado.grupo_depositos_id
+          ? {
+            ...pago,
+            cantidad_depositos: indicesGrupo.length,
+            grupo_depositos_index: indicesGrupo.indexOf(pagoIndex),
+          }
+          : pago
+      ));
+    });
   };
 
   // Totales
@@ -50,18 +230,32 @@ export function Paso2Pagos({ comprobante, pagosIniciales, onNext, onBack, onPago
   const montoComprobante = Number(comprobante?.monto) || 0;
   const pendiente = montoComprobante - totalPagado;
   const excede = totalPagado > montoComprobante;
+  const hayDiferencia = totalPagado > 0
+    && Math.round(totalPagado * 100) !== Math.round(montoComprobante * 100);
 
-  const todosCompletos = pagos.length > 0 && pagos.every(p => p.id_medio_pago && Number(p.monto) > 0);
+  const todosCompletos = pagos.length > 0 && pagos.every((p) => {
+    const monto = Number(p.monto);
+    if (!p.id_medio_pago || !Number.isFinite(monto) || monto <= 0) return false;
+    if (String(p.nombre_medio || '').trim().toLowerCase() !== 'vale') return true;
+    const montoEfectivo = Number(p.monto_efectivo);
+    const montoVirtual = Number(p.monto_virtual);
+    return Number.isFinite(montoEfectivo) && montoEfectivo > 0 &&
+      Number.isFinite(montoVirtual) && montoVirtual > 0 &&
+      Number(p.id_medio_virtual) > 0 &&
+      !valeTotalNoCuadra(p);
+  });
 
   // FIX: detectar los 3 tipos de error por separado
   const sinPagos = pagos.length === 0;
   const pagosIncompletos = pagos.length > 0 && !todosCompletos;
   const hayExceso = excede;
 
-  const hayError = intentoAvanzar && (sinPagos || pagosIncompletos || hayExceso);
+  const hayError = intentoAvanzar && (
+    sinPagos || pagosIncompletos || hayExceso || hayDiferencia
+  );
 
   const handleContinuar = () => {
-    if (sinPagos || pagosIncompletos || hayExceso) {
+    if (sinPagos || pagosIncompletos || hayExceso || hayDiferencia) {
       setIntentoAvanzar(true);
       return;
     }
@@ -99,6 +293,15 @@ export function Paso2Pagos({ comprobante, pagosIniciales, onNext, onBack, onPago
                   </p>
                   <p className="text-xs sm:text-sm text-red-800 dark:text-red-300 mt-1">
                     Diferencia: S/ {(totalPagado - montoComprobante).toFixed(2)}. Ajusta el monto de los pagos.
+                  </p>
+                </>
+              ) : hayDiferencia ? (
+                <>
+                  <p className="font-bold text-sm sm:text-base">
+                    El total de pagos debe coincidir con el monto del comprobante
+                  </p>
+                  <p className="text-xs sm:text-sm text-red-800 dark:text-red-300 mt-1">
+                    Diferencia: S/ {Math.abs(pendiente).toFixed(2)}. Ajusta los montos antes de continuar.
                   </p>
                 </>
               ) : (
@@ -187,9 +390,24 @@ export function Paso2Pagos({ comprobante, pagosIniciales, onNext, onBack, onPago
               pagos={pagos}
               comprobante={comprobante}
               onPagoChange={(updated) => handlePagoChange(index, updated)}
+              onPrepararOcr={() => handlePrepararOcr(index)}
+              onCantidadDepositosChange={(cantidad) => (
+                handleCantidadDepositosChange(index, cantidad)
+              )}
+              onDepositosDetectados={handleDepositosDetectados}
               onEliminar={() => handleEliminarPago(index)}
               puedeEliminar={pagos.length > 1}
-              mostrarError={intentoAvanzar && (!pago.id_medio_pago || !Number(pago.monto))}
+              mostrarError={intentoAvanzar && (
+                !pago.id_medio_pago ||
+                !Number(pago.monto) ||
+                (String(pago.nombre_medio || '').trim().toLowerCase() === 'vale' &&
+                  (!Number(pago.monto_efectivo) || !Number(pago.monto_virtual) ||
+                    !Number(pago.id_medio_virtual)))
+              )}
+              errorMontoVale={intentoAvanzar && (
+                String(pago.nombre_medio || '').trim().toLowerCase() === 'vale' &&
+                valeTotalNoCuadra(pago)
+              )}
             />
           ))}
         </div>
@@ -200,7 +418,7 @@ export function Paso2Pagos({ comprobante, pagosIniciales, onNext, onBack, onPago
         <button
           type="button"
           onClick={handleAgregarPago}
-          className="w-full py-2.5 sm:py-3 border border-dashed border-gray-300 dark:border-slate-700 rounded-lg text-gray-700 dark:text-slate-200 hover:text-gray-900 dark:hover:text-slate-100 hover:border-gray-400 dark:hover:border-slate-600 hover:bg-gray-50 dark:hover:bg-slate-700 transition-colors flex items-center justify-center gap-2 font-medium text-sm"
+          className="min-h-11 w-full border border-dashed border-gray-300 dark:border-slate-700 rounded-lg py-2.5 sm:py-3 text-gray-700 dark:text-slate-200 hover:text-gray-900 dark:hover:text-slate-100 hover:border-gray-400 dark:hover:border-slate-600 hover:bg-gray-50 dark:hover:bg-slate-700 transition-colors flex items-center justify-center gap-2 font-medium text-sm"
         >
           <Plus className="w-4 h-4" />
           Agregar otro pago
@@ -209,12 +427,12 @@ export function Paso2Pagos({ comprobante, pagosIniciales, onNext, onBack, onPago
 
       {/* Card de totales */}
       <div className="bg-white dark:bg-slate-800/60 rounded-xl border border-gray-200 dark:border-slate-600 p-3 sm:p-6">
-        <div className="grid grid-cols-2 gap-2 sm:gap-4 mb-3">
+        <div className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2 sm:gap-4">
           <div>
             <p className="text-[10px] sm:text-xs text-gray-500 dark:text-slate-400">Monto operación</p>
             <p className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100 tabular-nums">S/ {montoComprobante.toFixed(2)}</p>
           </div>
-          <div className="text-right">
+          <div className="text-left sm:text-right">
             <p className="text-[10px] sm:text-xs text-gray-500 dark:text-slate-400">Total pagado</p>
             <p className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100 tabular-nums">S/ {totalPagado.toFixed(2)}</p>
           </div>
@@ -275,6 +493,10 @@ function inicialPagoVacio() {
     nombre_medio: '',
     es_efectivo: false,
     monto: '',
+    monto_efectivo: '',
+    monto_virtual: '',
+    id_medio_virtual: null,
+    cantidad_depositos: 1,
     referencia: '',
     observacion: '',
     evidencia: null,

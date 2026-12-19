@@ -305,6 +305,14 @@ export function SalidasCaja() {
       return;
     }
 
+    if (excedeEfectivoDisponible) {
+      setErrorModal({
+        message: `El monto supera el efectivo disponible (${formatCurrency(efectivoDisponible)}).`,
+        isTurnoError: false
+      });
+      return;
+    }
+
     if (!formSalida.motivo.trim()) {
       setErrorModal({ message: 'El motivo de la salida es obligatorio.', isTurnoError: false });
       return;
@@ -312,11 +320,18 @@ export function SalidasCaja() {
 
     setGuardando(true);
     try {
+      const cierreSeleccionadoPayload = cierresDisponibles.find(
+        (cierre) => String(cierre.id_cierre) === String(formSalida.id_cierre)
+      );
+      const fechaParaPayload = cierreSeleccionadoPayload
+        ? cierreSeleccionadoPayload.fecha
+        : new Date().toLocaleDateString('en-CA');
+
       const payload = {
         id_cierre: formSalida.id_cierre ? Number(formSalida.id_cierre) : null,
         id_tipo_salida: Number(formSalida.id_tipo_salida),
         id_comprobante: formSalida.id_comprobante ? Number(formSalida.id_comprobante) : null,
-        fecha: new Date().toLocaleDateString('en-CA'),
+        fecha: fechaParaPayload,
         monto: montoNum,
         motivo: formSalida.motivo.trim(),
         observacion: formSalida.observacion.trim() || null,
@@ -334,12 +349,11 @@ export function SalidasCaja() {
       }, 1000);
     } catch (err) {
       console.error('Error al registrar salida de caja:', err);
-      const status = err.response?.status;
       const msj = err.response?.data?.message || err.message || 'Error al registrar la salida de caja';
       
       setErrorModal({
         message: msj,
-        isTurnoError: status === 409
+        isTurnoError: /\b(turnos?|cierres?)\b/i.test(msj)
       });
       setGuardando(false);
     }
@@ -371,6 +385,17 @@ export function SalidasCaja() {
     setFechaFiltro('');
     setTipoFiltro('');
   };
+
+  const cierreSeleccionado = cierresDisponibles.find(
+    (cierre) => String(cierre.id_cierre) === String(formSalida.id_cierre)
+  );
+  const efectivoDisponible = cierreSeleccionado
+    ? Number(cierreSeleccionado.efectivo_esperado || 0) - Number(cierreSeleccionado.total_salidas || 0)
+    : null;
+  const montoIngresado = Number(formSalida.monto);
+  const excedeEfectivoDisponible = efectivoDisponible !== null &&
+    montoIngresado > 0 &&
+    montoIngresado > efectivoDisponible;
 
   const getStorageUrl = (salida) => {
     if (salida?.url_firmada) return salida.url_firmada;
@@ -520,7 +545,7 @@ export function SalidasCaja() {
                           : 'bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-400 border border-indigo-200/60 dark:border-indigo-800/60'
                       }`}>
                         {esManana ? <Sun className="h-3 w-3" /> : <Moon className="h-3 w-3" />}
-                        {salida.turno}
+                        {formatearFecha(salida.fecha_cierre)} - Turno {salida.turno}
                       </span>
                     )}
                   </div>
@@ -596,7 +621,7 @@ export function SalidasCaja() {
                             }`}
                           >
                             {esManana ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-                            Turno {salida.turno}
+                            {formatearFecha(salida.fecha_cierre)} - Turno {salida.turno}
                           </span>
                         ) : (
                           <span className="text-xs text-slate-400 dark:text-slate-500">
@@ -640,15 +665,15 @@ export function SalidasCaja() {
 
       {/* MODAL */}
       {modalAbierto && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 dark:bg-black/70 backdrop-blur-sm p-3 sm:p-6">
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-2xl dark:shadow-none max-h-[95vh] sm:max-h-[90vh] flex flex-col overflow-hidden">
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-950/60 p-2 backdrop-blur-sm dark:bg-black/70 sm:items-center sm:p-6">
+          <div className="my-auto flex max-h-[90vh] max-h-[90dvh] w-[95%] max-w-lg flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-800 dark:shadow-none">
             <div className="bg-gradient-to-r from-blue-600 to-blue-800 p-4 sm:p-6 text-white relative overflow-hidden shrink-0">
               <div className="relative z-10 flex justify-between items-center">
                 <div className="min-w-0">
                   <h2 className="text-lg sm:text-xl font-bold truncate">Registrar Salida de Caja</h2>
                   <p className="text-blue-100 text-[11px] sm:text-sm mt-0.5 sm:mt-1">Registra egresos con cargo al turno</p>
                 </div>
-                <button type="button" onClick={cerrarModal} disabled={guardando} className="text-white hover:bg-white/20 p-2 rounded-full transition-colors cursor-pointer flex-shrink-0 ml-2">
+                <button type="button" onClick={cerrarModal} disabled={guardando} aria-label="Cerrar modal" className="ml-2 inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white transition-colors hover:bg-white/20 disabled:opacity-50">
                   <X className="h-5 w-5" />
                 </button>
               </div>
@@ -664,8 +689,7 @@ export function SalidasCaja() {
                   <div className="flex items-start gap-2 sm:gap-3">
                     <AlertTriangle className={`h-4 w-4 sm:h-5 sm:w-5 shrink-0 mt-0.5 ${errorModal.isTurnoError ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'}`} />
                     <div className="flex-1 min-w-0">
-                      <p className="font-bold">{errorModal.isTurnoError ? 'Turno Pendiente de Cierre' : 'No se pudo registrar la salida'}</p>
-                      <p className="mt-0.5 text-[11px] sm:text-xs leading-relaxed">{errorModal.message}</p>
+                      <p className="text-[11px] sm:text-xs font-semibold leading-relaxed">{errorModal.message}</p>
                     </div>
                   </div>
                   {errorModal.isTurnoError && (
@@ -745,6 +769,11 @@ export function SalidasCaja() {
                   placeholder="0.00"
                   className="w-full h-10 sm:h-12 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 sm:px-4 text-xs sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:ring-2 focus:ring-blue-500 outline-none transition-all tabular-nums"
                 />
+                {excedeEfectivoDisponible && (
+                  <p className="mt-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400" role="alert">
+                    El monto supera el efectivo disponible ({formatCurrency(efectivoDisponible)})
+                  </p>
+                )}
               </div>
 
               <div>
@@ -785,8 +814,8 @@ export function SalidasCaja() {
                 </button>
                 <button
                   type="submit"
-                  disabled={guardando}
-                  className="h-10 sm:h-11 flex-1 rounded-xl bg-brand-orange text-xs sm:text-sm font-bold text-white shadow-md dark:shadow-none shadow-brand-orange/20 transition hover:bg-brand-orange-hover active:scale-95 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+                  disabled={guardando || excedeEfectivoDisponible}
+                  className="h-10 sm:h-11 flex-1 rounded-xl bg-brand-orange text-xs sm:text-sm font-bold text-white shadow-md dark:shadow-none shadow-brand-orange/20 transition hover:bg-brand-orange-hover active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {guardando ? (
                     <>

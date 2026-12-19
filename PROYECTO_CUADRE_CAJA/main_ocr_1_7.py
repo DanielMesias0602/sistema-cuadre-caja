@@ -4,6 +4,9 @@ import sys
 
 from paddleocr import PaddleOCR
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 # ============================================================
 # NUEVO: SINGLETON PADDLE OCR (Mantiene el modelo en RAM)
 # ============================================================
@@ -686,12 +689,357 @@ def extraer_monto_tolerante(texto, etiqueta):
     return None
 
 
+def extraer_total_explicito(texto):
+    patron = re.compile(
+        r"(?im)^[ \t]*TOTAL\b[ \t]*"
+        r"(?:(?:S[ \t]*[/|][ \t]*:?)|:)?[ \t]*"
+        r"(?:S[ \t]*[/|][ \t]*:?[ \t]*)?"
+        r"(?:\r?\n[ \t]*(?:S[ \t]*[/|][ \t]*:?[ \t]*)?)?"
+        r"(\d{1,3}(?:[.,]\d{3})*[.,]\d{2})(?!\d)"
+    )
+    coincidencia = patron.search(texto)
+    if coincidencia:
+        return normalizar_monto(coincidencia.group(1))
+    return None
+
+
+def extraer_totales_desordenados(texto):
+    lineas = _texto_comprobante_sin_json(texto).splitlines()
+    patron_etiqueta = re.compile(
+        r"\bOP\.?\s*GRAVADA(?=\s|S|:|$)|"
+        r"\bI\.?\s*G\.?\s*V\.?(?=\s|S|:|$)|"
+        r"\bTOTAL(?=\s|S|:|$)",
+        re.IGNORECASE
+    )
+    indices_etiquetas = [
+        indice
+        for indice, linea in enumerate(lineas)
+        if patron_etiqueta.search(linea)
+    ]
+    if not indices_etiquetas:
+        return None
+
+    texto_etiquetas = "\n".join(lineas)
+    if not re.search(
+        r"\bOP\.?\s*GRAVADA(?=\s|S|:|$)",
+        texto_etiquetas,
+        re.IGNORECASE
+    ):
+        return None
+    if not re.search(
+        r"\bI\.?\s*G\.?\s*V\.?(?=\s|S|:|$)",
+        texto_etiquetas,
+        re.IGNORECASE
+    ):
+        return None
+    if not re.search(r"\bTOTAL(?=\s|S|:|$)", texto_etiquetas, re.IGNORECASE):
+        return None
+
+    inicio = min(indices_etiquetas)
+    fin = min(len(lineas), max(indices_etiquetas) + 6)
+    patron_monto = re.compile(
+        r"(?<![\d/])\d{1,3}(?:[.,]\d{3})*[.,]\d{2}(?!\d)"
+    )
+    montos = [
+        normalizar_monto(coincidencia.group(0))
+        for linea in lineas[inicio:fin]
+        for coincidencia in patron_monto.finditer(linea)
+    ]
+    if len(montos) != 3 or any(monto is None for monto in montos):
+        return None
+
+    op_gravada_candidata, igv_candidato, total_candidato = sorted(montos)
+    if abs((op_gravada_candidata + igv_candidato) - total_candidato) > 0.10:
+        return None
+
+    igv_calculado = round(op_gravada_candidata * 0.18, 2)
+    if abs(igv_candidato - igv_calculado) > 0.10:
+        op_gravada_candidata, igv_candidato = igv_candidato, op_gravada_candidata
+        igv_calculado = round(op_gravada_candidata * 0.18, 2)
+        if abs(igv_candidato - igv_calculado) > 0.10:
+            return None
+
+    return op_gravada_candidata, igv_candidato, total_candidato
+
+
+def extraer_totales_matematicos(texto):
+    lineas = _texto_comprobante_sin_json(texto).splitlines()
+    patron_total = re.compile(
+        r"\bTOTAL(?=\s|S|:|$)",
+        re.IGNORECASE
+    )
+    indices_total = [
+        indice
+        for indice, linea in enumerate(lineas)
+        if patron_total.search(linea)
+    ]
+    if not indices_total:
+        return None
+
+    indice_total = indices_total[-1]
+    lineas_totales = lineas[indice_total:indice_total + 6]
+    patron_monto = re.compile(
+        r"(?<![\d/])\d{1,3}(?:[.,]\d{3})*[.,]\d{2}(?!\d)"
+    )
+    montos = [
+        normalizar_monto(coincidencia.group(0))
+        for linea in lineas_totales
+        for coincidencia in patron_monto.finditer(linea)
+    ]
+    montos = [monto for monto in montos if monto is not None and monto > 0]
+    if not montos:
+        return None
+
+    total = max(montos)
+    igv = round(total - (total / 1.18), 2)
+    op_gravada = round(total - igv, 2)
+    return op_gravada, igv, total
+
+
+def validar_totales_comprobante(resultado):
+    op_gravada = resultado.get("op_gravada")
+    igv = resultado.get("igv")
+    total = resultado.get("total")
+
+    if total is None:
+        if op_gravada is not None and igv is not None:
+            if round(op_gravada, 2) == round(igv, 2) and op_gravada > 0:
+                resultado["igv"] = round(op_gravada * 0.18, 2)
+                resultado["total"] = round(op_gravada + resultado["igv"], 2)
+            else:
+                resultado["total"] = round(op_gravada + igv, 2)
+        return resultado
+
+    if op_gravada is not None and igv is not None:
+        montos_iguales = round(op_gravada, 2) == round(igv, 2)
+        suma_coincide = abs((op_gravada + igv) - total) <= 0.10
+
+        if suma_coincide and not montos_iguales:
+            return resultado
+
+        igv_calculado = round(total - op_gravada, 2)
+        if igv_calculado >= 0:
+            resultado["igv"] = igv_calculado
+            return resultado
+
+        op_gravada_calculada = round(total - igv, 2)
+        if op_gravada_calculada >= 0:
+            resultado["op_gravada"] = op_gravada_calculada
+            return resultado
+
+    elif op_gravada is not None:
+        igv_calculado = round(total - op_gravada, 2)
+        if igv_calculado >= 0:
+            resultado["igv"] = igv_calculado
+            return resultado
+
+    elif igv is not None:
+        op_gravada_calculada = round(total - igv, 2)
+        if op_gravada_calculada >= 0:
+            resultado["op_gravada"] = op_gravada_calculada
+            return resultado
+
+    resultado["igv"] = round(total * 0.18 / 1.18, 2)
+    resultado["op_gravada"] = round(total - resultado["igv"], 2)
+    return resultado
+
+
+def corregir_nombres_espanoles(nombre):
+    if not nombre:
+        return nombre
+
+    correcciones = {
+        "PENA": "PEÑA",
+        "MUNOZ": "MUÑOZ",
+        "CANAS": "CAÑAS",
+        "NINO": "NIÑO",
+    }
+
+    def corregir_token(coincidencia):
+        token = coincidencia.group(0)
+        corregido = correcciones[token.upper()]
+        if token.isupper():
+            return corregido
+        if token.islower():
+            return corregido.lower()
+        return corregido[0] + corregido[1:].lower()
+
+    patron = re.compile(
+        r"\b(?:PENA|MUNOZ|CANAS|NINO)\b",
+        flags=re.IGNORECASE
+    )
+    return patron.sub(corregir_token, str(nombre))
+
+
+def reconstruir_espacios_nombre(nombre):
+    if not nombre:
+        return nombre
+
+    texto = str(nombre).strip()
+    if not texto or re.search(r"\s", texto):
+        return nombre
+
+    vocabulario = {
+        "ALEXANDRA", "ALEXIS", "ALFREDO", "ANA", "ANDREA", "ANGEL",
+        "ANTONIO", "CARMEN", "CARLOS", "CYNTHIA", "DAVID",
+        "EDWIN", "ELENA", "EMILIO", "FERNANDA", "FRANCESCA", "FRANCISCO",
+        "GABRIEL", "GLORIA", "IRENE", "JAVIER", "JESUS", "JOSE", "JUAN",
+        "JULIA", "LAURA", "LIZ", "LORENA", "LUIS", "MANUEL", "MARIA",
+        "MARTIN", "MIGUEL", "NATALY", "PEDRO", "ROSA", "SANDRA", "THALIA",
+        "ZENON", "AYBAR", "CAÑAS", "CASTRO", "DIAZ", "FERNANDEZ", "FLORES",
+        "GARCIA", "GONZALES", "GONZALEZ", "LOZA", "MARTINEZ", "MEDINA",
+        "MENDOZA", "MUÑOZ", "PAREDES", "PENA", "PEÑA", "PEREZ", "RAMIREZ",
+        "REBATA", "REBATTA", "ROJAS", "SALAZAR", "SANCHEZ", "SENISSE",
+        "SILVA", "SORIA", "SORIANO", "TORRES", "VALENCIA", "VARGAS",
+        "VASQUEZ", "VEGA",
+    }
+
+    normalizado = texto.upper()
+    mejores = [None] * (len(normalizado) + 1)
+    mejores[0] = []
+
+    for inicio in range(len(normalizado)):
+        if mejores[inicio] is None:
+            continue
+        for fin in range(inicio + 2, min(len(normalizado), inicio + 16) + 1):
+            palabra = normalizado[inicio:fin]
+            if palabra not in vocabulario:
+                continue
+            candidato = mejores[inicio] + [palabra]
+            actual = mejores[fin]
+            if actual is None or len(candidato) < len(actual):
+                mejores[fin] = candidato
+
+    partes = mejores[-1]
+    if not partes or len(partes) < 2:
+        return nombre
+
+    def conservar_formato(palabra):
+        if texto.isupper():
+            return palabra
+        if texto.islower():
+            return palabra.lower()
+        return palabra.capitalize()
+
+    return " ".join(conservar_formato(palabra) for palabra in partes)
+
+
+def _texto_comprobante_sin_json(texto_completo):
+    texto = str(texto_completo or "").split("DATOS EXTRAIDOS:", 1)[0]
+    lineas_limpias = []
+
+    for linea in texto.splitlines():
+        linea = re.sub(r"^\s*\[\s*\d+(?:[.,]\d+)?\s*\]\s*", "", linea)
+        cortes = [
+            posicion
+            for caracter in ('{', '}', '"', '[', ']')
+            if (posicion := linea.find(caracter)) >= 0
+        ]
+        match_null = re.search(r"\bnull\b", linea, flags=re.IGNORECASE)
+        if match_null:
+            cortes.append(match_null.start())
+        if cortes:
+            linea = linea[:min(cortes)]
+        lineas_limpias.append(linea.rstrip())
+
+    return "\n".join(lineas_limpias)
+
+
 def extraer_cliente(texto_completo):
     """
-    Busca CLIENTE o NOMBRE y captura el nombre real.
-    Tolera: valor en misma linea con ':', valor en siguiente linea,
-    ruido como 'oda' intercalado, multiples lineas.
+    Busca CLIENTE o NOMBRE y limita la captura al nombre, sin incorporar
+    descripciones, direcciones ni campos posteriores.
     """
+    patron_fin_nombre = re.compile(
+        r"\b(?:REPRESENTACI[ÓO]N|DIRECCI[ÓO]N|RUC|DNI|VENDEDOR|PEDIDOS|"
+        r"PUNTO\s+DE\s+VENTA)\b|"
+        r"(?<!\S)(?:AV|JR|CAL|OTR)\.|https?\b\S*|www\.\S*",
+        flags=re.IGNORECASE
+    )
+    etiquetas_parada = re.compile(
+        r"^(?:REPRESENTACI[ÓO]N|DIRECCI[ÓO]N|DNI|RUC|TOTAL|SUBTOTAL|IGV|OP\.?|"
+        r"EFECTIVO|VENDEDOR(?:\s*\(\s*A\s*\))?|PEDIDOS|PUNTO\s+DE\s+VENTA|"
+        r"AV\.|JR\.|CAL\.|OTR\.|HTTPS?://|WWW\.|TIPO|SERIE|N[ÚU]MERO|FECHA|HORA|"
+        r"TEL[ÉE]FONO|CORREO|MONEDA|FORMA\s+DE\s+PAGO)\b",
+        flags=re.IGNORECASE
+    )
+    texto_ocr = _texto_comprobante_sin_json(texto_completo)
+    lineas = [linea.strip() for linea in texto_ocr.splitlines()]
+
+    def limpiar_valor(valor):
+        coincidencia_fin = patron_fin_nombre.search(valor)
+        if coincidencia_fin:
+            valor = valor[:coincidencia_fin.start()]
+        valor = re.split(
+            r"\b(?:null|undefined|productos|tipo_comprobante)\b",
+            valor,
+            maxsplit=1,
+            flags=re.IGNORECASE
+        )[0]
+        valor = re.split(
+            r"\s*(?=(?:DIRECCI[ÓO]N|DNI|RUC|TOTAL|SUBTOTAL|IGV|OP\.?|"
+            r"EFECTIVO|VENDEDOR|TIPO|SERIE|N[ÚU]MERO|FECHA|HORA|"
+            r"TEL[ÉE]FONO|CORREO|MONEDA|FORMA\s+DE\s+PAGO)\b)",
+            valor,
+            maxsplit=1,
+            flags=re.IGNORECASE
+        )[0]
+        valor = re.sub(r"[^a-zA-ZÁÉÍÓÚÜÑáéíóúüñ\s.&/-]", "", valor)
+        valor = re.sub(r"\s+", " ", valor).strip(" :-")
+        if len(valor) > 60:
+            puntos = [coincidencia.start() for coincidencia in re.finditer(r"\.", valor)]
+            palabras_clave = [
+                coincidencia.start()
+                for coincidencia in patron_fin_nombre.finditer(valor)
+            ]
+            cortes = puntos + palabras_clave
+            valor = valor[:min(cortes)] if cortes else valor[:60]
+            valor = valor[:60].rstrip()
+        return valor
+
+    def normalizar_nombre(valor):
+        nombre = corregir_nombres_espanoles(
+            reconstruir_espacios_nombre(valor)
+        )
+        return nombre[:60].rstrip() if len(nombre) > 60 else nombre
+
+    for indice, linea in enumerate(lineas):
+        match = re.match(
+            r"^\s*(?:CLIENTE|NOMBRE)\b\s*:?\s*([^\r\n]{0,160})$",
+            linea,
+            re.IGNORECASE
+        )
+        if not match:
+            continue
+
+        partes = []
+        valor_inicial = limpiar_valor(match.group(1))
+        if valor_inicial:
+            partes.append(valor_inicial)
+        else:
+            siguiente_indice = indice + 1
+            while siguiente_indice < len(lineas) and not lineas[siguiente_indice]:
+                siguiente_indice += 1
+            if siguiente_indice < len(lineas):
+                siguiente = lineas[siguiente_indice]
+                if not etiquetas_parada.match(siguiente):
+                    candidato = limpiar_valor(siguiente)
+                    if candidato and not re.search(r"\d{2,}", candidato):
+                        partes.append(candidato)
+                        siguiente_indice += 1
+                        if siguiente_indice < len(lineas):
+                            sufijo = limpiar_valor(lineas[siguiente_indice])
+                            if re.fullmatch(
+                                r"(?:S\.?\s*A\.?\s*C\.?|E\.?\s*I\.?\s*R\.?\s*L\.?|S\.?\s*A\.?)",
+                                sufijo,
+                                flags=re.IGNORECASE
+                            ):
+                                partes.append(sufijo)
+
+        nombre = re.sub(r"\s+", " ", " ".join(partes)).strip()
+        if len(nombre) >= 4:
+            return normalizar_nombre(nombre)
+
     PALABRAS_RUIDO = [
         'representacion', 'impresa', 'comprobante', 'electronico',
         'documento', 'consulta', 'gracias', 'pedidos', 'aceptan',
@@ -701,22 +1049,22 @@ def extraer_cliente(texto_completo):
         'null', 'undefined', 'true', 'false', 'none'
     ]
 
-    lineas = [l.strip() for l in texto_completo.split('\n') if l.strip()]
+    lineas = [l.strip() for l in texto_ocr.split('\n') if l.strip()]
 
     for i, linea in enumerate(lineas):
         linea_upper = linea.upper()
         if 'CLIENTE' in linea_upper or 'NOMBRE' in linea_upper:
-            # Caso 1: misma linea con ':'
+            # Compatibilidad con etiquetas OCR embebidas en una línea.
             if ':' in linea:
                 partes = linea.split(':', 1)
                 if len(partes) > 1:
-                    valor = partes[1].strip()
+                    valor = limpiar_valor(partes[1])
                     if len(valor) >= 4 and re.search(r"[A-Za-zÁÉÍÓÚáéíóúÑñ]{4,}", valor):
                         if not any(p in valor.lower() for p in PALABRAS_RUIDO):
-                            return valor
+                            return normalizar_nombre(valor)
 
-            # Caso 2: buscar en las siguientes 5 lineas
-            for j in range(i + 1, min(i + 6, len(lineas))):
+            # Compatibilidad con OCR que pone el valor en la línea siguiente.
+            for j in range(i + 1, min(i + 2, len(lineas))):
                 linea_j = lineas[j]
                 linea_j_upper = linea_j.upper()
                 linea_j_lower = linea_j.lower()
@@ -736,9 +1084,53 @@ def extraer_cliente(texto_completo):
                     continue
 
                 # Limpiar y retornar
-                limpio = re.sub(r"[^a-zA-ZÁÉÍÓÚáéíóúÑñ\s.]", "", linea_j).strip()
+                limpio = limpiar_valor(linea_j)
                 if len(limpio) >= 4:
-                    return limpio
+                    return normalizar_nombre(limpio)
+
+    return None
+
+
+def extraer_vendedor(texto_completo):
+    texto_ocr = _texto_comprobante_sin_json(texto_completo)
+    lineas = [linea.strip() for linea in texto_ocr.splitlines()]
+    etiquetas_parada = re.compile(
+        r"^(?:CLIENTE|NOMBRE|RUC|DNI|DIRECCI[ÓO]N|FECHA|HORA|"
+        r"TIPO|SERIE|N[ÚU]MERO|OP\.?|IGV|TOTAL|EFECTIVO)\b",
+        flags=re.IGNORECASE
+    )
+
+    for indice, linea in enumerate(lineas):
+        match = re.match(
+            r"^\s*VENDEDOR\s*(?:\(\s*A\s*\)|A)?\s*:?\s*([^\r\n]{0,160})$",
+            linea,
+            flags=re.IGNORECASE
+        )
+        if not match:
+            continue
+
+        valor = match.group(1).strip()
+        if not valor:
+            for siguiente in lineas[indice + 1:indice + 3]:
+                if etiquetas_parada.match(siguiente):
+                    break
+                if siguiente:
+                    valor = siguiente
+                    break
+
+        valor = re.split(
+            r"\s*(?=(?:CLIENTE|NOMBRE|RUC|DNI|DIRECCI[ÓO]N|FECHA|HORA|"
+            r"TIPO|SERIE|N[ÚU]MERO|OP\.?|IGV|TOTAL|EFECTIVO)\b)",
+            valor,
+            maxsplit=1,
+            flags=re.IGNORECASE
+        )[0]
+        valor = re.sub(r"^[\s,:;*]+|[\s,:;*]+$", "", valor)
+        valor = limpiar_texto(valor)
+        if valor and re.search(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}", valor):
+            return corregir_nombres_espanoles(
+                reconstruir_espacios_nombre(valor)
+            )
 
     return None
 
@@ -747,13 +1139,15 @@ def extraer_serie_numero(texto_completo):
     """
     Tolera N°, No, Nº, y formatos con/sin guion.
     """
+    texto_ocr = _texto_comprobante_sin_json(texto_completo)
     patrones = [
+        r"(?<![A-Z0-9])N?((?:FE|BE)\d{2,4})\s*[- ]\s*(\d{6,})(?!\d)",
         r"N[o°º]?\s*([A-Z]{2}\d{2,4})\s*-\s*(\d{6,})",
         r"N[o°º]?\s*([A-Z]{2}\d{2,4})\s+(\d{6,})",
         r"([A-Z]{2}\d{2,4})-(\d{6,})",
     ]
     for patron in patrones:
-        coincidencia = re.search(patron, texto_completo, flags=re.IGNORECASE)
+        coincidencia = re.search(patron, texto_ocr, flags=re.IGNORECASE)
         if coincidencia:
             return coincidencia.group(1).upper(), coincidencia.group(2)
     return None, None
@@ -789,18 +1183,19 @@ def extraer_datos_comprobante(textos):
     # TIPO
     # ========================================================
 
-    if re.search(
-        r"FACTURA\s+ELECTR[ÓO]NICA",
-        texto_completo,
-        flags=re.IGNORECASE
-    ):
+    texto_tipo = _texto_comprobante_sin_json(texto_completo).upper().translate(str.maketrans({
+        "Á": "A",
+        "É": "E",
+        "Í": "I",
+        "Ó": "O",
+        "Ú": "U",
+        "Ü": "U",
+    }))
+    tipo_normalizado = re.sub(r"[^A-Z]", "", texto_tipo)
+    if "FACTURA" in tipo_normalizado:
         resultado["tipo_comprobante"] = "FACTURA"
 
-    elif re.search(
-        r"BOLETA\s+DE\s+VENTA",
-        texto_completo,
-        flags=re.IGNORECASE
-    ):
+    elif "BOLETA" in tipo_normalizado:
         resultado["tipo_comprobante"] = "BOLETA"
 
     # ========================================================
@@ -819,7 +1214,7 @@ def extraer_datos_comprobante(textos):
 
     fecha = buscar_patron(
         texto_completo,
-        r"FECHA\s+DE\s+EMISI[ÓO]N[\s\S]{0,60}?(\d{2}/\d{2}/\d{4})"
+        r"FECHA\s*DE\s*EMISI[ÓO]N[\s\S]{0,80}?(\d{2}/\d{2}/\d{4})"
     )
 
     if fecha:
@@ -829,11 +1224,11 @@ def extraer_datos_comprobante(textos):
     # HORA
     # ========================================================
 
-    hora = buscar_patron(
-        texto_completo,
-        r"HORA\s*:\s*"
-        r"(\d{2}:\d{2}:\d{2})"
+    coincidencia_hora = re.search(
+        r"(?<!\d)(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?!\d)",
+        _texto_comprobante_sin_json(texto_completo)
     )
+    hora = coincidencia_hora.group(0) if coincidencia_hora else None
 
     if hora:
         resultado["hora"] = hora
@@ -842,16 +1237,12 @@ def extraer_datos_comprobante(textos):
     # VENDEDOR
     # ========================================================
 
-    vendedor = buscar_patron(
-        texto_completo,
-        r"VENDEDOR\s*"
-        r"(?:\(\s*A\s*\)|A)?"
-        r"\s*:\s*"
-        r"([^\r\n]+)"
-    )
+    vendedor = extraer_vendedor(texto_completo)
 
     if vendedor:
-        vendedor = limpiar_texto(vendedor)
+        vendedor = corregir_nombres_espanoles(
+            reconstruir_espacios_nombre(limpiar_texto(vendedor))
+        )
         if vendedor:
             resultado["vendedor"] = vendedor
 
@@ -891,10 +1282,13 @@ def extraer_datos_comprobante(textos):
     # TOTAL (tolerante)
     # ========================================================
 
-    total = extraer_monto_tolerante(
-        texto_completo,
-        r"TOTAL\s*S[/|]\s*:?"
-    )
+    total = extraer_total_explicito(texto_completo)
+
+    if total is None:
+        total = extraer_monto_tolerante(
+            texto_completo,
+            r"TOTAL\s*S[/|]\s*:?"
+        )
 
     if total is not None:
         resultado["total"] = total
@@ -911,26 +1305,97 @@ def extraer_datos_comprobante(textos):
     if efectivo is not None:
         resultado["efectivo"] = efectivo
 
+    totales_desordenados = extraer_totales_desordenados(texto_completo)
+    if totales_desordenados is not None:
+        (
+            resultado["op_gravada"],
+            resultado["igv"],
+            resultado["total"],
+        ) = totales_desordenados
+
+    totales_matematicos = extraer_totales_matematicos(texto_completo)
+    if totales_matematicos is not None:
+        (
+            resultado["op_gravada"],
+            resultado["igv"],
+            resultado["total"],
+        ) = totales_matematicos
+
+    op_gravada_final = resultado["op_gravada"]
+    igv_final = resultado["igv"]
+    total_final = resultado["total"]
+    if op_gravada_final is not None and igv_final is not None:
+        total_calculado = round(op_gravada_final + igv_final, 2)
+        if total_final is None or total_final < total_calculado:
+            resultado["total"] = total_calculado
+
     # ========================================================
-    # FALLBACK MATEMATICO
+    # VALIDACION MATEMATICA DE TOTALES
     # ========================================================
 
-    igv = resultado["igv"]
-    op_gravada = resultado["op_gravada"]
-    total = resultado["total"]
-
-    if op_gravada is not None and igv is not None and total is None:
-        resultado["total"] = round(op_gravada + igv, 2)
-    elif op_gravada is not None and total is not None and igv is None:
-        resultado["igv"] = round(total - op_gravada, 2)
-    elif igv is not None and total is not None and op_gravada is None:
-        resultado["op_gravada"] = round(total - igv, 2)
+    validar_totales_comprobante(resultado)
 
     # ========================================================
     # PRODUCTOS (orquesta las 3 estrategias)
     # ========================================================
 
     resultado["productos"] = []
+
+    lineas = [str(linea) for linea in textos if linea]
+    texto_fallback = " ".join(lineas)
+
+    if not resultado["fecha"]:
+        texto_encabezado_fecha = " ".join(
+            str(linea) for linea in textos[:15] if linea
+        )
+        coincidencia_fecha = re.search(
+            r"(\d{2}[/-]\d{2}[/-]\d{4})",
+            texto_encabezado_fecha,
+        )
+        if coincidencia_fecha:
+            resultado["fecha"] = coincidencia_fecha.group(1).strip()
+            print(f"FALLBACK FECHA APLICADO: {resultado['fecha']}")
+        else:
+            coincidencia_fecha = re.search(
+                r"(\d{2})[/-](\d{2})[/-](\d{2,4})",
+                texto_encabezado_fecha,
+            )
+            if coincidencia_fecha:
+                dia, mes, anio = coincidencia_fecha.groups()
+                if len(anio) == 2:
+                    anio = f"20{anio}"
+                resultado["fecha"] = f"{dia}/{mes}/{anio}".strip()
+                print(f"FALLBACK FECHA APLICADO: {resultado['fecha']}")
+
+    if resultado["fecha"] is None:
+        for linea_fecha in textos:
+            coincidencia_fecha = re.search(
+                r"\b(\d{2})[/\-](\d{2})[/\-](20\d{2})\b",
+                str(linea_fecha),
+            )
+            if coincidencia_fecha:
+                dia, mes, anio = coincidencia_fecha.groups()
+                if 1 <= int(dia) <= 31 and 1 <= int(mes) <= 12:
+                    resultado["fecha"] = coincidencia_fecha.group(0)
+                    break
+
+    if resultado["hora"] is None:
+        for linea_hora in textos:
+            coincidencia_hora = re.search(
+                r"\b([01]\d|2[0-3]):([0-5]\d):[0-5]\d\b",
+                str(linea_hora),
+            )
+            if coincidencia_hora:
+                resultado["hora"] = coincidencia_hora.group(0)
+                break
+
+    if not resultado["hora"]:
+        coincidencia_hora = re.search(
+            r"(\d{2}:\d{2}(?::\d{2})?)",
+            texto_fallback,
+        )
+        if coincidencia_hora:
+            resultado["hora"] = coincidencia_hora.group(1).strip()
 
     return resultado
 

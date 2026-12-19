@@ -18,6 +18,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import api from '../../../lib/api';
+import { normalizarFechaISO } from '../../../utils/fecha';
 
 const ICONOS = {
   banknote: Banknote,
@@ -48,7 +49,12 @@ const getCamposOCR = (datosOCR, medioPago) => {
   const campos = [];
 
   if (datosOCR.monto != null) campos.push({ icon: 'banknote', label: 'Monto', value: `S/ ${Number(datosOCR.monto).toFixed(2)}`, color: 'emerald' });
-  if (datosOCR.fecha_operacion) campos.push({ icon: 'calendar', label: 'Fecha', value: datosOCR.fecha_operacion, color: 'blue' });
+  if (datosOCR.fecha_operacion) campos.push({
+    icon: 'calendar',
+    label: 'Fecha',
+    value: normalizarFechaISO(datosOCR.fecha_operacion) || datosOCR.fecha_operacion,
+    color: 'blue',
+  });
   if (datosOCR.hora_operacion) campos.push({ icon: 'clock', label: 'Hora', value: datosOCR.hora_operacion, color: 'teal' });
 
   if (medio.includes('tarjeta') || datosOCR.aplicacion_banco === 'CULQI') {
@@ -84,7 +90,7 @@ function CamposConToggle({ campos, storageKey, expandidos, onToggle }) {
 
   return (
     <div>
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-4">
         {prioritarios.map((c, i) => (
           <CampoOCR key={`prio-${i}`} {...c} />
         ))}
@@ -93,7 +99,7 @@ function CamposConToggle({ campos, storageKey, expandidos, onToggle }) {
       {extras.length > 0 && (
         <>
           {estaExpandido && (
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-2">
+            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-4">
               {extras.map((c, i) => (
                 <CampoOCR key={`extra-${i}`} {...c} />
               ))}
@@ -123,8 +129,10 @@ function CamposConToggle({ campos, storageKey, expandidos, onToggle }) {
   );
 }
 
-const base64ToBlob = (base64, contentType = 'image/jpeg') => {
+const base64ToBlob = (base64) => {
   const partes = base64.split(',');
+  const mimeMatch = partes[0].match(/:(.*?);/);
+  const contentType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
   const contenido = partes.length > 1 ? partes[1] : partes[0];
   const byteCharacters = atob(contenido);
   const byteArrays = [];
@@ -139,6 +147,17 @@ const base64ToBlob = (base64, contentType = 'image/jpeg') => {
   }
 
   return new Blob(byteArrays, { type: contentType });
+};
+
+const adjuntarArchivo = (formData, archivo, nombreAlternativo) => {
+  if (!(archivo instanceof Blob) || archivo.size === 0) {
+    throw new Error('La evidencia seleccionada está vacía o no es válida. Vuelve a adjuntarla.');
+  }
+
+  const nombre = archivo instanceof File && archivo.name
+    ? archivo.name
+    : nombreAlternativo;
+  formData.append('archivo', archivo, nombre);
 };
 
 const normalizarTexto = (valor) =>
@@ -180,6 +199,7 @@ export function Paso4Confirmacion({
   evidenciasEmpresa = {},
   evidenciaEmpresa,
   ocrEmpresa,
+  onDataChange,
   onBack,
   onCancel,
   onSuccess,
@@ -195,6 +215,16 @@ export function Paso4Confirmacion({
   };
 
   const listaPagos = Array.isArray(pagos) ? pagos : [];
+  const handleFechaPagoChange = (index, fecha) => {
+    onDataChange?.({
+      pagos: listaPagos.map((pago, pagoIndex) => (
+        pagoIndex === index
+          ? { ...pago, fecha_operacion: fecha, fecha_operacion_editada: true }
+          : pago
+      )),
+    });
+  };
+
   const montoOperacion = Number.parseFloat(comprobante?.monto) || 0;
   const totalPagado = listaPagos.reduce((sum, pago) => sum + (Number.parseFloat(pago?.monto) || 0), 0);
   const pendiente = Math.max(0, montoOperacion - totalPagado);
@@ -203,7 +233,11 @@ export function Paso4Confirmacion({
     .map((pago, index) => ({ pago, index }))
     .filter(({ pago }) => pago?.es_efectivo === false);
   const totalTransferenciasCliente = pagosTransferencia.reduce(
-    (sum, { pago }) => sum + (Number.parseFloat(pago?.monto) || 0),
+    (sum, { pago }) => {
+      const esVale = obtenerMedioPago(pago) === 'vale';
+      const montoComparado = esVale ? pago?.monto_virtual : pago?.monto;
+      return sum + (Number.parseFloat(montoComparado) || 0);
+    },
     0
   );
   const evidenciasEmpresaPorPago = Object.keys(evidenciasEmpresa || {}).length > 0
@@ -265,6 +299,17 @@ export function Paso4Confirmacion({
         return;
       }
 
+      const pagoConFechaInvalida = listaPagos.find((pago) => {
+        if (!pago.fecha_operacion_editada) return false;
+        const fecha = pago.fecha_operacion;
+        return fecha && !normalizarFechaISO(fecha);
+      });
+      if (pagoConFechaInvalida) {
+        const index = listaPagos.indexOf(pagoConFechaInvalida) + 1;
+        setError(`La fecha de operación del pago #${index} no es válida. Revísala e ingrésala nuevamente.`);
+        return;
+      }
+
       const montoComprobante = Number(comprobante?.monto) || 0;
       const pendienteCalculado = montoComprobante - totalPagado;
       const estadoFinal = pendienteCalculado <= 0 ? 'PAGADA' : 'PENDIENTE';
@@ -274,59 +319,76 @@ export function Paso4Confirmacion({
 
       const evidenciasParaPayload = [];
 
-      if (evidenciaComprobante) {
-        const formDataComprobante = new FormData();
-        formDataComprobante.append('archivo', evidenciaComprobante);
-        const resUploadComprobante = await api.post('/evidencias/upload', formDataComprobante, { headers: { 'Content-Type': 'multipart/form-data' } });
-        const keyComprobante = resUploadComprobante.data?.data?.storage_key;
-        if (keyComprobante) {
-          evidenciasParaPayload.push({
-            tipo_evidencia: 'COMPROBANTE',
-            storage_key: keyComprobante,
-            fecha_evidencia: fechaISO,
-            observacion: 'Comprobante de operación',
-          });
-        }
-      }
-
-      for (const [indexStr, evidenciaPago] of Object.entries(evidenciasEmpresaPorPago)) {
-        const indexPago = Number(indexStr);
-        if (!Number.isSafeInteger(indexPago) || indexPago < 0 || !evidenciaPago?.evidencia) continue;
-        const formDataEmpresa = new FormData();
-        formDataEmpresa.append('archivo', evidenciaPago.evidencia);
-        const resUploadEmpresa = await api.post('/evidencias/upload', formDataEmpresa, { headers: { 'Content-Type': 'multipart/form-data' } });
-        const keyEmpresa = resUploadEmpresa.data?.data?.storage_key;
-        if (keyEmpresa) {
-          evidenciasParaPayload.push({
-            tipo_evidencia: 'EMPRESA',
-            storage_key: keyEmpresa,
-            index_pago: indexPago,
-            fecha_evidencia: fechaISO,
-            observacion: `Comprobante de ingreso a la cuenta de la empresa para el pago #${indexPago + 1}`,
-            datos_ocr: evidenciaPago.ocrData ? JSON.stringify(evidenciaPago.ocrData) : null,
-            texto_ocr: null,
-          });
-        }
-      }
-
-      for (const { pago, index } of pagosTransferencia) {
-        if (pago?.evidencia?.imagenBase64) {
-          const blob = base64ToBlob(pago.evidencia.imagenBase64, 'image/jpeg');
-          const file = new File([blob], `evidencia-cliente-${index + 1}.jpg`, { type: 'image/jpeg' });
-          const formDataCliente = new FormData();
-          formDataCliente.append('archivo', file);
-          const resUploadCliente = await api.post('/evidencias/upload', formDataCliente, { headers: { 'Content-Type': 'multipart/form-data' } });
-          const keyCliente = resUploadCliente.data?.data?.storage_key;
-          if (keyCliente) {
+      if (!esTodoEfectivo) {
+        if (evidenciaComprobante) {
+          const formDataComprobante = new FormData();
+          adjuntarArchivo(formDataComprobante, evidenciaComprobante, 'evidencia-comprobante.jpg');
+          const resUploadComprobante = await api.post('/evidencias/upload', formDataComprobante);
+          const keyComprobante = resUploadComprobante.data?.data?.storage_key;
+          if (keyComprobante) {
             evidenciasParaPayload.push({
-              tipo_evidencia: 'CLIENTE',
-              storage_key: keyCliente,
-              index_pago: index,
+              tipo_evidencia: 'COMPROBANTE',
+              storage_key: keyComprobante,
               fecha_evidencia: fechaISO,
-              observacion: `Evidencia de pago del cliente: ${pago.nombre_medio || pago.medio_pago || 'No especificado'}`,
-              datos_ocr: pago.evidencia.datosOCR ? JSON.stringify(pago.evidencia.datosOCR) : null,
-              texto_ocr: pago.evidencia.textoOcr || null,
+              observacion: 'Comprobante de operación',
             });
+          }
+        }
+
+        for (const [indexStr, evidenciaPago] of Object.entries(evidenciasEmpresaPorPago)) {
+          const indexPago = Number(indexStr);
+          if (!Number.isSafeInteger(indexPago) || indexPago < 0 || !evidenciaPago?.evidencia) continue;
+          const formDataEmpresa = new FormData();
+          adjuntarArchivo(formDataEmpresa, evidenciaPago.evidencia, `evidencia-empresa-${indexPago + 1}`);
+          const resUploadEmpresa = await api.post('/evidencias/upload', formDataEmpresa);
+          const keyEmpresa = resUploadEmpresa.data?.data?.storage_key;
+          if (keyEmpresa) {
+            evidenciasParaPayload.push({
+              tipo_evidencia: 'EMPRESA',
+              storage_key: keyEmpresa,
+              index_pago: indexPago,
+              fecha_evidencia: fechaISO,
+              observacion: `Comprobante de ingreso a la cuenta de la empresa para el pago #${indexPago + 1}`,
+              datos_ocr: evidenciaPago.ocrData ? JSON.stringify(evidenciaPago.ocrData) : null,
+              texto_ocr: null,
+            });
+          }
+        }
+
+        const gruposEvidenciaClienteProcesados = new Set();
+        for (const { pago, index } of pagosTransferencia) {
+          if (pago?.evidencia?.imagenBase64) {
+            const grupoId = pago.grupo_depositos_id;
+            const grupoKey = grupoId ? `grupo:${grupoId}` : `pago:${index}`;
+            if (gruposEvidenciaClienteProcesados.has(grupoKey)) continue;
+            gruposEvidenciaClienteProcesados.add(grupoKey);
+
+            const indicesPago = grupoId
+              ? pagosTransferencia
+                .filter(({ pago: pagoGrupo }) => pagoGrupo.grupo_depositos_id === grupoId)
+                .map(({ index: indexPago }) => indexPago)
+              : [index];
+            const blob = base64ToBlob(pago.evidencia.imagenBase64);
+            const extension = blob.type.split('/')[1] || 'jpg';
+            const nombreArchivo = `evidencia-cliente-${index + 1}.${extension}`;
+            const file = new File([blob], nombreArchivo, { type: blob.type });
+            const formDataCliente = new FormData();
+            adjuntarArchivo(formDataCliente, file, nombreArchivo);
+            const resUploadCliente = await api.post('/evidencias/upload', formDataCliente);
+            const keyCliente = resUploadCliente.data?.data?.storage_key;
+            if (keyCliente) {
+              evidenciasParaPayload.push({
+                tipo_evidencia: 'CLIENTE',
+                storage_key: keyCliente,
+                index_pagos: indicesPago,
+                fecha_evidencia: fechaISO,
+                observacion: grupoId
+                  ? `Evidencia compartida del cliente para ${indicesPago.length} depósitos`
+                  : `Evidencia de pago del cliente: ${pago.nombre_medio || pago.medio_pago || 'No especificado'}`,
+                datos_ocr: pago.evidencia.datosOCR ? JSON.stringify(pago.evidencia.datosOCR) : null,
+                texto_ocr: pago.evidencia.textoOcr || null,
+              });
+            }
           }
         }
       }
@@ -351,8 +413,15 @@ export function Paso4Confirmacion({
           let obsFinal = pago.observacion || '';
           let extras = [];
           if (pago.beneficiario) extras.push(`Benef: ${pago.beneficiario}`);
+          if (pago.banco) extras.push(`Banco: ${pago.banco}`);
+          if (pago.hora_operacion) extras.push(`Hora Op: ${pago.hora_operacion}`);
           if (pago.cuenta_destino) extras.push(`Cta Destino: ${pago.cuenta_destino}`);
-          if (pago.fecha_operacion) extras.push(`Fecha Op: ${pago.fecha_operacion}`);
+          const fechaPago = normalizarFechaISO(
+            pago.fecha_operacion_editada
+              ? pago.fecha_operacion
+              : pago.fecha_operacion || pago.evidencia?.datosOCR?.fecha_operacion
+          );
+          if (fechaPago) extras.push(`Fecha Op: ${fechaPago}`);
           
           if (extras.length > 0) {
             const extrasStr = extras.join(' | ');
@@ -362,9 +431,16 @@ export function Paso4Confirmacion({
           return {
             id_medio_pago: pago.id_medio_pago,
             monto: Number(pago.monto),
+            monto_efectivo: pago.monto_efectivo === '' || pago.monto_efectivo == null
+              ? null
+              : Number(pago.monto_efectivo),
+            monto_virtual: pago.monto_virtual === '' || pago.monto_virtual == null
+              ? null
+              : Number(pago.monto_virtual),
+            id_medio_virtual: pago.id_medio_virtual || null,
             referencia_bancaria: pago.referencia || null,
             observacion: obsFinal || null,
-            fecha_operacion: pago.fecha_operacion || pago.evidencia?.datosOCR?.fecha_operacion || null,
+            fecha_operacion: fechaPago || null,
           };
         }),
         evidencias: evidenciasParaPayload,
@@ -512,7 +588,7 @@ export function Paso4Confirmacion({
             : 'Información ingresada manualmente para la boleta/factura.'}
         </p>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 sm:gap-3">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 sm:gap-3 lg:grid-cols-3">
           {comprobante?.cliente && <CampoOCR icon="user" label="Cliente" value={comprobante.cliente} color="indigo" />}
           {comprobante?.vendedor && <CampoOCR icon="user" label="Vendedor" value={comprobante.vendedor} color="orange" />}
           {comprobante?.hora && <CampoOCR icon="clock" label="Hora" value={comprobante.hora} color="teal" />}
@@ -596,6 +672,20 @@ export function Paso4Confirmacion({
                     </p>
                     <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums flex-shrink-0">{formatPEN(pago.monto)}</span>
                   </div>
+
+                  <label className="mb-3 block text-[11px] sm:text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Fecha de operación
+                    <input
+                      type="date"
+                      value={normalizarFechaISO(
+                        pago.fecha_operacion_editada
+                          ? pago.fecha_operacion
+                          : pago.fecha_operacion || pago.evidencia?.datosOCR?.fecha_operacion
+                      )}
+                      onChange={(event) => handleFechaPagoChange(index, event.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-orange focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </label>
 
                   <div>
                     <p className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">Evidencia del cliente</p>

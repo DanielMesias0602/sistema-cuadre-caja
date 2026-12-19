@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import api from '../../lib/api';
 import { useAuth } from '../../hooks/useAuth';
+import { construirPayloadEdicionPago } from './pagoEditPayload.js';
 
 export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
   const { user } = useAuth();
@@ -38,7 +39,15 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
 
   // ESTADOS PARA EDICIÓN
   const [isEditing, setIsEditing] = useState(false);
-  const [editForm, setEditForm] = useState({ id_medio_pago: '', monto: '', referencia_bancaria: '', observacion: '' });
+  const [editForm, setEditForm] = useState({
+    id_medio_pago: '',
+    monto: '',
+    monto_efectivo: '0',
+    monto_virtual: '',
+    id_medio_virtual: '',
+    referencia_bancaria: '',
+    observacion: '',
+  });
   const [mediosPago, setMediosPago] = useState([]);
   const [loadingSave, setLoadingSave] = useState(false);
   const [errorSave, setErrorSave] = useState(null);
@@ -126,12 +135,18 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
   );
   const urlEvidencia = evidenciaCliente?.url_firmada || null;
   const esPagoEfectivo = esEfectivo(pago);
+  const esEdicionVale = mediosPago.find(
+    (item) => String(item.id_medio_pago) === String(editForm.id_medio_pago)
+  )?.nombre?.trim().toLowerCase() === 'vale';
   
   const esEdicionEfectivo = (() => {
     const medio = mediosPago.find(
       (item) => String(item.id_medio_pago) === String(editForm.id_medio_pago)
     );
-    return !medio || medio.es_efectivo === true;
+    return !medio || (
+      String(medio.nombre || '').trim().toLowerCase() !== 'vale' &&
+      medio.es_efectivo === true
+    );
   })();
 
   const renderMedioIcon = (medio) => {
@@ -166,6 +181,9 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
     setEditForm({
       id_medio_pago: pago.id_medio_pago || '',
       monto: pago.monto || '',
+      monto_efectivo: '0',
+      monto_virtual: pago.monto || '',
+      id_medio_virtual: esEfectivo(pago) ? '' : (pago.id_medio_pago || ''),
       referencia_bancaria: pago.referencia || '',
       observacion: pago.observacion || ''
     });
@@ -177,12 +195,10 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
     try {
       setLoadingSave(true);
       setErrorSave(null);
-      const payload = {
-        id_medio_pago: Number(editForm.id_medio_pago),
-        monto: Number(editForm.monto),
-        referencia_bancaria: esEdicionEfectivo ? null : (editForm.referencia_bancaria || null),
-        observacion: editForm.observacion || null
-      };
+      const payload = construirPayloadEdicionPago(editForm, {
+        esEfectivo: esEdicionEfectivo,
+        esVale: esEdicionVale,
+      });
       await api.put(`/pagos/${pago.id_pago}`, payload);
       const recargaCompletada = await onUpdateSuccess?.();
       if (recargaCompletada === false) {
@@ -234,7 +250,7 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
       {/* VISOR DE EVIDENCIA EN SPLIT-SCREEN */}
       {isImageOpen && urlEvidencia && (
         <div
-          className="fixed inset-y-0 left-0 z-[60] flex flex-col items-center justify-center bg-slate-950/95 border-r border-slate-700 p-3 sm:p-6 backdrop-blur-md select-none w-full lg:right-[500px] lg:w-auto animate-in fade-in duration-200"
+          className="fixed inset-y-0 left-0 z-[60] flex w-full flex-col items-center justify-center border-r border-slate-700 bg-slate-950/95 p-3 backdrop-blur-md select-none animate-in fade-in duration-200 sm:p-6 xl:right-[500px] xl:w-auto"
           onClick={(e) => e.stopPropagation()}
         >
           <button
@@ -267,7 +283,7 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
         aria-modal="true"
         className={`absolute inset-y-0 right-0 z-30 flex w-full max-w-[500px] flex-col bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-2xl dark:shadow-none shadow-slate-900/20 transition-transform duration-300 ease-out ${open ? 'translate-x-0' : 'translate-x-full'}`}
       >
-        <header className="border-b border-slate-100 dark:border-slate-700 px-6 pb-6 pt-5 sm:px-8 shrink-0">
+        <header className="shrink-0 border-b border-slate-100 px-4 pb-4 pt-4 dark:border-slate-700 sm:px-8 sm:pb-6 sm:pt-5">
           <div className="flex items-center justify-between">
             <div>
               {esOperacionAnulada ? (
@@ -290,7 +306,7 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
                 <button
                   type="button"
                   onClick={handleEditClick}
-                  className="flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-700 px-3 py-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 shadow-sm dark:shadow-none transition-colors hover:bg-slate-50 dark:hover:bg-slate-600 hover:text-brand-orange"
+                  className="flex min-h-11 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 shadow-sm transition-colors hover:bg-slate-50 hover:text-brand-orange dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200 dark:shadow-none dark:hover:bg-slate-600"
                 >
                   <Pencil className="h-3.5 w-3.5" /><span>Editar</span>
                 </button>
@@ -299,7 +315,7 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
                 ref={closeRef}
                 type="button"
                 onClick={onClose}
-                className="flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-700 p-2 text-slate-500 dark:text-slate-400 shadow-sm dark:shadow-none transition-colors hover:bg-slate-100 dark:hover:bg-slate-600 hover:text-rose-600"
+                className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-300 bg-white p-2 text-slate-500 shadow-sm transition-colors hover:bg-slate-100 hover:text-rose-600 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-400 dark:shadow-none dark:hover:bg-slate-600"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -319,6 +335,42 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
               <p className="mt-6 text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">Monto de este Pago</p>
               <p className={`mt-1 text-4xl font-black tracking-tight tabular-nums ${esOperacionAnulada ? 'text-slate-400 line-through' : 'text-brand-orange'}`}>{formatCurrency(pago.monto)}</p>
             </>
+          ) : esEdicionVale ? (
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Parte en efectivo (S/)
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={editForm.monto_efectivo}
+                  onChange={(e) => {
+                    const montoEfectivo = e.target.value;
+                    const total = Number(montoEfectivo || 0) + Number(editForm.monto_virtual || 0);
+                    setEditForm({ ...editForm, monto_efectivo: montoEfectivo, monto: String(total) });
+                  }}
+                  className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-base font-bold text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Parte virtual (S/)
+                <input
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  value={editForm.monto_virtual}
+                  onChange={(e) => {
+                    const montoVirtual = e.target.value;
+                    const total = Number(editForm.monto_efectivo || 0) + Number(montoVirtual || 0);
+                    setEditForm({ ...editForm, monto_virtual: montoVirtual, monto: String(total) });
+                  }}
+                  className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-base font-bold text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+              <p className="text-sm font-bold text-slate-700 dark:text-slate-200 sm:col-span-2">
+                Total: {formatCurrency(Number(editForm.monto_efectivo || 0) + Number(editForm.monto_virtual || 0))}
+              </p>
+            </div>
           ) : (
             <div className="mt-4">
               <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">Nuevo Monto (S/)</label>
@@ -333,7 +385,7 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
           )}
         </header>
 
-        <div className="flex-1 overflow-y-auto bg-slate-50/60 dark:bg-slate-900/70 px-6 py-6 sm:px-8">
+        <div className="min-h-0 flex-1 overflow-y-auto bg-slate-50/60 px-4 py-4 dark:bg-slate-900/70 sm:px-8 sm:py-6">
           {errorSave && (
             <div className="mb-4 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 rounded-xl p-4 flex items-start gap-3">
               <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 flex-shrink-0 mt-0.5" />
@@ -375,6 +427,35 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
                   )}
                 </div>
 
+                {isEditing && esEdicionVale && (
+                  <div className="flex flex-col gap-1 border-b border-slate-100 pb-3 dark:border-slate-700">
+                    <label htmlFor="medio-virtual-vale" className="text-xs text-slate-500 dark:text-slate-400">
+                      Medio de pago virtual
+                    </label>
+                    <select
+                      id="medio-virtual-vale"
+                      value={editForm.id_medio_virtual}
+                      onChange={(e) => setEditForm({ ...editForm, id_medio_virtual: e.target.value })}
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-bold text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    >
+                      <option value="">Selecciona un medio virtual</option>
+                      {mediosPago
+                        .filter((medio) => (
+                          !medio.es_efectivo &&
+                          String(medio.nombre || '').trim().toLowerCase() !== 'vale'
+                        ))
+                        .map((medio) => (
+                          <option key={medio.id_medio_pago} value={medio.id_medio_pago}>
+                            {medio.nombre}
+                          </option>
+                        ))}
+                    </select>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Si ya existe un pago en efectivo en esta operación, indica 0 en la parte efectiva.
+                    </p>
+                  </div>
+                )}
+
                 {((isEditing && !esEdicionEfectivo) || (!isEditing && !esPagoEfectivo)) && (
                   <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-700 pb-3">
                     <span className="text-xs text-slate-500 dark:text-slate-400 w-1/3">Nro. Referencia</span>
@@ -411,7 +492,7 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
 
                 <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-700 pb-3">
                   <span className="text-xs text-slate-500 dark:text-slate-400">Cliente</span>
-                  <span className={`max-w-[230px] truncate text-right text-xs font-semibold ${esOperacionAnulada ? 'text-slate-400' : 'text-slate-900 dark:text-slate-100'}`}>{pago.cliente}</span>
+                  <span className={`max-w-[230px] whitespace-normal break-words text-right text-xs font-semibold ${esOperacionAnulada ? 'text-slate-400' : 'text-slate-900 dark:text-slate-100'}`}>{pago.cliente}</span>
                 </div>
 
                 <div className="flex items-center justify-between">
@@ -486,7 +567,7 @@ export function PagoDetailDrawer({ selectedPago, onClose, onUpdateSuccess }) {
           </div>
         </div>
 
-        <footer className="flex flex-col gap-3 border-t border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-6 py-4 sm:px-8 shrink-0">
+        <footer className="flex shrink-0 flex-col gap-3 border-t border-slate-200 bg-white px-4 py-3 dark:border-slate-700 dark:bg-slate-800 sm:px-8 sm:py-4">
           {isEditing ? (
             <div className="flex gap-3">
               <button

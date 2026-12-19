@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import api from '../../lib/api';
-import { useSocket } from '../../hooks/useSocket';
+import { useDatosActualizados } from '../../hooks/useSocket';
 import { PagoDetailDrawer } from './PagoDetailDrawer';
 import { DateRangePicker } from '../../components/ui/DateRangePicker';
 import {
@@ -15,14 +15,18 @@ import {
   Clock,
   Receipt,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Eye,
   XCircle,
   Image as ImageIcon
 } from 'lucide-react';
 
+const REGISTROS_POR_PAGINA = 30;
+
 export function Pagos() {
-  const socket = useSocket();
   const [operaciones, setOperaciones] = useState([]);
+  const [mediosPago, setMediosPago] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -30,14 +34,62 @@ export function Pagos() {
   const [fechaDesde, setFechaDesde] = useState('');
   const [fechaHasta, setFechaHasta] = useState('');
   const [medioFiltro, setMedioFiltro] = useState('');
+  const [pagina, setPagina] = useState(1);
 
   const [selectedPago, setSelectedPago] = useState(null);
   const [drawerAbierto, setDrawerAbierto] = useState(false);
   const cargarDatos = useCallback(async () => {
     try {
-      const res = await api.get('/operaciones');
-      const data = res.data?.data || res.data;
-      setOperaciones(Array.isArray(data) ? data : []);
+      const [resOperaciones, resMediosPago] = await Promise.all([
+        api.get('/operaciones'),
+        api.get('/medios-pago'),
+      ]);
+      const data = resOperaciones.data?.data || resOperaciones.data;
+      const catalogoMediosPago = resMediosPago.data?.data || resMediosPago.data;
+      const listaOperaciones = Array.isArray(data) ? data : [];
+      if (!Array.isArray(catalogoMediosPago)) {
+        throw new Error('La respuesta del catálogo de medios de pago no es válida.');
+      }
+
+      setOperaciones(listaOperaciones);
+      setMediosPago(catalogoMediosPago);
+      setSelectedPago((actual) => {
+        if (!actual) return actual;
+
+        const operacion = listaOperaciones.find(
+          (item) => Number(item.id_operacion) === Number(actual.id_operacion)
+        );
+        const pagosOperacion = Array.isArray(operacion?.pagos)
+          ? operacion.pagos
+          : Array.isArray(operacion?.payments)
+            ? operacion.payments
+            : [];
+        const pagoActualizado = pagosOperacion.find(
+          (item) => Number(item.id_pago) === Number(actual.id_pago)
+        );
+        if (!operacion || !pagoActualizado) return actual;
+
+        return {
+          ...actual,
+          id_medio_pago: pagoActualizado.id_medio_pago,
+          fecha: operacion.fecha || actual.fecha,
+          hora: operacion.hora || actual.hora,
+          comprobante: `${operacion.tipo_comprobante || 'DOC'} ${operacion.serie || ''}-${operacion.numero || ''}`.trim(),
+          tipo_comprobante: operacion.tipo_comprobante || 'DOC',
+          serie: operacion.serie || '',
+          numero: operacion.numero || '',
+          cliente: operacion.cliente || 'No registrado',
+          vendedor: operacion.vendedor || '-',
+          medio_pago: pagoActualizado.medio_pago || pagoActualizado.nombre_medio || actual.medio_pago,
+          monto: Number(pagoActualizado.monto || 0),
+          referencia: pagoActualizado.referencia || pagoActualizado.referencia_bancaria || '',
+          observacion: pagoActualizado.observacion || '',
+          estado: pagoActualizado.estado || operacion.estado || 'PENDIENTE',
+          estado_operacion: operacion.estado || 'PENDIENTE',
+          esAnulada: String(operacion.estado || '').toUpperCase() === 'ANULADA',
+          operacionCompleta: operacion,
+        };
+      });
       setError(null);
       return true;
     } catch (err) {
@@ -59,18 +111,9 @@ export function Pagos() {
     void Promise.resolve().then(cargarDatos);
   }, [cargarDatos]);
 
-  useEffect(() => {
-    if (!socket) return undefined;
-    const actualizarPagos = () => {
-      void cargarDatos();
-    };
-    const eventos = ['operacion_creada', 'pago_actualizado', 'ajuste_creado'];
-    eventos.forEach((evento) => socket.on(evento, actualizarPagos));
-
-    return () => {
-      eventos.forEach((evento) => socket.off(evento, actualizarPagos));
-    };
-  }, [socket, cargarDatos]);
+  useDatosActualizados(() => {
+    void cargarDatos();
+  });
 
   const todosLosPagos = useMemo(() => {
     const list = [];
@@ -125,12 +168,16 @@ export function Pagos() {
     return list;
   }, [operaciones]);
   const mediosDisponibles = useMemo(() => {
-    const set = new Set();
+    const set = new Set(
+      mediosPago
+        .map((medio) => String(medio.nombre || '').trim())
+        .filter(Boolean)
+    );
     todosLosPagos.forEach((p) => {
-      if (p.medio_pago) set.add(p.medio_pago);
+      if (p.medio_pago) set.add(p.medio_pago.trim());
     });
-    return Array.from(set).sort();
-  }, [todosLosPagos]);
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
+  }, [mediosPago, todosLosPagos]);
 
   const pagosFiltrados = useMemo(() => {
     return todosLosPagos.filter((p) => {
@@ -150,6 +197,37 @@ export function Pagos() {
       return true;
     });
   }, [todosLosPagos, busqueda, fechaDesde, fechaHasta, medioFiltro]);
+
+  const paginasPagos = useMemo(() => {
+    const gruposPorOperacion = new Map();
+    pagosFiltrados.forEach((pago) => {
+      const clave = pago.id_operacion ?? pago.id_pago_unico;
+      if (!gruposPorOperacion.has(clave)) gruposPorOperacion.set(clave, []);
+      gruposPorOperacion.get(clave).push(pago);
+    });
+
+    const paginas = [];
+    let paginaActual = [];
+    let registrosEnPagina = 0;
+
+    gruposPorOperacion.forEach((grupo) => {
+      if (registrosEnPagina > 0 && registrosEnPagina + grupo.length > REGISTROS_POR_PAGINA) {
+        paginas.push(paginaActual);
+        paginaActual = [];
+        registrosEnPagina = 0;
+      }
+
+      paginaActual.push(...grupo);
+      registrosEnPagina += grupo.length;
+    });
+
+    if (paginaActual.length > 0) paginas.push(paginaActual);
+    return paginas;
+  }, [pagosFiltrados]);
+
+  const totalPaginas = Math.max(1, paginasPagos.length);
+  const paginaActual = Math.min(pagina, totalPaginas);
+  const pagosPaginados = paginasPagos[paginaActual - 1] || [];
 
   const { totalRecaudado, totalEfectivo, totalVirtual, cantEfectivo, cantVirtual } = useMemo(() => {
     let recaudado = 0;
@@ -192,6 +270,7 @@ export function Pagos() {
   };
 
   const limpiarFiltros = () => {
+    setPagina(1);
     setBusqueda('');
     setFechaDesde('');
     setFechaHasta('');
@@ -241,7 +320,7 @@ export function Pagos() {
             type="button"
             onClick={recargarDatos}
             disabled={loading}
-            className="inline-flex h-9 sm:h-10 items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800/60 px-3 sm:px-3.5 text-xs font-semibold text-slate-700 dark:text-slate-200 shadow-sm dark:shadow-none transition hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-slate-100 active:scale-95 disabled:opacity-50"
+            className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50 hover:text-slate-900 active:scale-95 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-200 dark:shadow-none dark:hover:bg-slate-700 dark:hover:text-slate-100 sm:px-3.5"
             title="Recargar datos"
           >
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
@@ -313,7 +392,7 @@ export function Pagos() {
               type="text"
               placeholder="Buscar cliente, referencia..."
               value={busqueda}
-              onChange={(e) => setBusqueda(e.target.value)}
+              onChange={(e) => { setPagina(1); setBusqueda(e.target.value); }}
               className="w-full h-[42px] pl-10 pr-4 rounded-xl border border-slate-400 dark:border-slate-500 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition focus:border-brand-orange focus:ring-2 focus:ring-brand-orange/20 outline-none"
             />
           </div>
@@ -323,6 +402,7 @@ export function Pagos() {
               fechaDesde={fechaDesde}
               fechaHasta={fechaHasta}
               onChange={({ fechaDesde: newDesde, fechaHasta: newHasta }) => {
+                setPagina(1);
                 setFechaDesde(newDesde);
                 setFechaHasta(newHasta);
               }}
@@ -333,7 +413,7 @@ export function Pagos() {
             <Filter className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400 dark:text-slate-500" />
             <select
               value={medioFiltro}
-              onChange={(e) => setMedioFiltro(e.target.value)}
+              onChange={(e) => { setPagina(1); setMedioFiltro(e.target.value); }}
               className="w-full h-[42px] pl-10 pr-9 rounded-xl border border-slate-400 dark:border-slate-500 bg-white dark:bg-slate-900 text-sm text-slate-700 dark:text-slate-100 transition focus:border-brand-orange focus:ring-2 focus:ring-brand-orange/20 outline-none appearance-none cursor-pointer"
             >
               <option value="">Todos los medios</option>
@@ -403,7 +483,7 @@ export function Pagos() {
             </div>
           ) : (
             <div className="divide-y divide-slate-200 dark:divide-slate-600">
-              {pagosFiltrados.map((pago) => {
+              {pagosPaginados.map((pago) => {
                 const urlFinal = pago.evidencia_url || null;
 
                 const isVerificado =
@@ -561,8 +641,8 @@ export function Pagos() {
                 </tr>
               </thead>
               <tbody className="text-xs">
-                {pagosFiltrados.map((pago, index) => {
-                  const esMismaOperacion = index > 0 && pagosFiltrados[index - 1].id_operacion === pago.id_operacion;
+                {pagosPaginados.map((pago, index) => {
+                  const esMismaOperacion = index > 0 && pagosPaginados[index - 1].id_operacion === pago.id_operacion;
 
                   const urlFinal = pago.evidencia_url || null;
 
@@ -601,7 +681,7 @@ export function Pagos() {
                       </td>
 
                       <td className="px-3 py-3.5">
-                        <div className={`max-w-[190px] truncate font-medium ${pago.esAnulada ? 'text-slate-400' : 'text-slate-900 dark:text-slate-100'}`} title={pago.cliente}>
+                        <div className={`max-w-[190px] whitespace-normal break-words font-medium ${pago.esAnulada ? 'text-slate-400' : 'text-slate-900 dark:text-slate-100'}`} title={pago.cliente}>
                           {pago.cliente}
                         </div>
                         <div className="text-[11px] text-slate-400 dark:text-slate-500">
@@ -627,10 +707,10 @@ export function Pagos() {
                           <span className="inline-block rounded-md bg-slate-100 dark:bg-slate-700 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200">
                             {pago.referencia}
                           </span>
+                        ) : !(pago.medio_pago || '').toLowerCase().includes('efectivo') ? (
+                          <span className="text-slate-400 dark:text-slate-500">Sin referencia</span>
                         ) : (
-                          <span className="inline-flex items-center gap-1.5 text-slate-400 dark:text-slate-500" title="Imagen no disponible">
-                            <ImageIcon className="h-4 w-4" /> Imagen no disponible
-                          </span>
+                          <span className="text-slate-400 dark:text-slate-500">-</span>
                         )}
                       </td>
 
@@ -672,7 +752,7 @@ export function Pagos() {
                               setSelectedPago(pago);
                               setDrawerAbierto(true);
                             }}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 px-3 py-1.5 text-xs font-semibold text-blue-600 dark:text-blue-300 transition hover:bg-blue-100 dark:hover:bg-blue-900/50 hover:text-blue-700 dark:hover:text-blue-200 cursor-pointer"
+                            className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-600 transition hover:bg-blue-100 hover:text-blue-700 dark:bg-blue-950/40 dark:text-blue-300 dark:hover:bg-blue-900/50 dark:hover:text-blue-200"
                             title="Ver evidencia"
                           >
                             <Eye className="h-4 w-4" />
@@ -690,7 +770,7 @@ export function Pagos() {
                             setSelectedPago(pago);
                             setDrawerAbierto(true);
                           }}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 shadow-2xs dark:shadow-none transition hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-slate-100 active:scale-95 cursor-pointer"
+                          className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-2xs transition hover:bg-slate-50 hover:text-slate-900 active:scale-95 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:shadow-none dark:hover:bg-slate-700 dark:hover:text-slate-100"
                           title="Ver detalle del pago"
                         >
                           <Eye className="h-3.5 w-3.5" />
@@ -705,10 +785,36 @@ export function Pagos() {
           )}
         </div>
 
+        {!loading && !error && pagosFiltrados.length > 0 && (
+          <div className="flex items-center justify-center gap-3 border-t border-slate-300 bg-white px-3 py-3 dark:border-slate-600 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => setPagina((actual) => Math.max(1, actual - 1))}
+              disabled={paginaActual === 1}
+              className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-300 px-3 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <ChevronLeft className="h-4 w-4" />
+              Anterior
+            </button>
+            <span className="text-xs font-semibold tabular-nums text-slate-600 dark:text-slate-300">
+              Página {paginaActual} de {totalPaginas}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPagina((actual) => Math.min(totalPaginas, actual + 1))}
+              disabled={paginaActual === totalPaginas}
+              className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-300 px-3 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              Siguiente
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
         {!loading && pagosFiltrados.length > 0 && (
           <div className="flex flex-col gap-2 border-t border-slate-300 dark:border-slate-600 bg-slate-50/60 dark:bg-slate-900/70 px-3 sm:px-6 py-3 sm:py-4 sm:flex-row sm:items-center sm:justify-between text-[11px] sm:text-xs">
             <span className="text-slate-500 dark:text-slate-400">
-              Mostrando <strong className="text-slate-800 dark:text-slate-200">{pagosFiltrados.length}</strong> de{' '}
+              Mostrando <strong className="text-slate-800 dark:text-slate-200">{pagosPaginados.length}</strong> de{' '}
               <strong className="text-slate-800 dark:text-slate-200">{todosLosPagos.length}</strong> pagos
             </span>
             <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">

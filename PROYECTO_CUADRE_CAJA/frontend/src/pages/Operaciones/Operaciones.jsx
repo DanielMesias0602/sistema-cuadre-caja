@@ -1,21 +1,50 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api from '../../lib/api';
-import { useSocket } from '../../hooks/useSocket';
+import { useDatosActualizados } from '../../hooks/useSocket';
 import { OperacionDetailDrawerPremium } from '../../components/dashboard/OperacionDetailDrawerPremium';
 import { DateRangePicker } from '../../components/ui/DateRangePicker';
+import { esPagoEfectivo, esPagoVale } from '../../utils/pago';
 import {
   Plus, Search, Calendar, Receipt,
   CheckCircle, Clock, AlertCircle, FileText,
-  User, CreditCard, Eye, Filter, ChevronDown, Sun, Moon, XCircle, X
+  User, CreditCard, Eye, Filter, ChevronDown, Sun, Moon, XCircle, X,
+  ChevronLeft, ChevronRight
 } from 'lucide-react';
+
+const REGISTROS_POR_PAGINA = 30;
+
+const obtenerMediosPagoOperacion = (pagos = []) => {
+  const pagosVale = pagos.filter(esPagoVale);
+  const hayVale = pagosVale.length > 0;
+  const pagosEfectivoVale = hayVale ? pagos.filter(esPagoEfectivo) : [];
+  const pagosRegulares = pagos.filter(
+    (pago) => !esPagoVale(pago) && !(hayVale && esPagoEfectivo(pago))
+  );
+  const medios = pagosRegulares.map((pago) => ({
+    medio: pago.medio_pago || pago.nombre_medio || 'Efectivo',
+    monto: Number(pago.monto || 0),
+    esVale: false,
+  }));
+
+  if (pagosVale.length > 0) {
+    medios.push({
+      medio: 'VALE',
+      monto: [...pagosVale, ...pagosEfectivoVale]
+        .reduce((total, pago) => total + Number(pago.monto || 0), 0),
+      esVale: true,
+    });
+  }
+
+  return medios;
+};
 
 export function Operaciones() {
   const navigate = useNavigate();
-  const socket = useSocket();
 
   const [operaciones, setOperaciones] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [pagina, setPagina] = useState(1);
 
   const [busqueda, setBusqueda] = useState('');
   const [fechaDesde, setFechaDesde] = useState('');
@@ -49,20 +78,18 @@ export function Operaciones() {
     void Promise.resolve().then(cargarOperaciones);
   }, [cargarOperaciones]);
 
-  useEffect(() => {
-    if (!socket) return undefined;
-    const actualizarOperaciones = () => {
-      void cargarOperaciones();
-    };
-    const eventos = ['operacion_creada', 'pago_actualizado', 'ajuste_creado'];
-    eventos.forEach((evento) => socket.on(evento, actualizarOperaciones));
-
-    return () => {
-      eventos.forEach((evento) => socket.off(evento, actualizarOperaciones));
-    };
-  }, [socket, cargarOperaciones]);
+  useDatosActualizados(async () => {
+    const lista = await cargarOperaciones();
+    setSelectedOp((actual) => {
+      if (!actual) return actual;
+      return lista.find(
+        (operacion) => Number(operacion.id_operacion) === Number(actual.id_operacion)
+      ) || actual;
+    });
+  });
 
   const limpiarFiltros = () => {
+    setPagina(1);
     setBusqueda('');
     setFechaDesde('');
     setFechaHasta('');
@@ -180,13 +207,32 @@ export function Operaciones() {
       const comp = `${op.tipo_comprobante || ''} ${op.serie || ''}-${op.numero || ''}`.toLowerCase();
       const cliente = (op.cliente || '').toLowerCase();
       const usuario = `${op.nombres || ''} ${op.apellidos || ''}`.toLowerCase();
-      if (!comp.includes(q) && !cliente.includes(q) && !usuario.includes(q)) return false;
+      const coincidePago = (Array.isArray(op.pagos) ? op.pagos : []).some((pago) => {
+        const datosPago = [
+          pago.medio_pago,
+          pago.nombre_medio,
+          pago.id_medio_pago,
+          pago.observacion,
+          esPagoVale(pago) ? 'Vale' : '',
+        ].join(' ').toLowerCase();
+        return datosPago.includes(q) || (
+          ['vale', 'vales'].includes(q) && esPagoVale(pago)
+        );
+      });
+      if (!comp.includes(q) && !cliente.includes(q) && !usuario.includes(q) && !coincidePago) return false;
     }
     if (fechaDesde && op.fecha < fechaDesde) return false;
     if (fechaHasta && op.fecha > fechaHasta) return false;
     if (estadoFiltro && (op.estado || '').toUpperCase() !== estadoFiltro.toUpperCase()) return false;
     return true;
   });
+
+  const totalPaginas = Math.max(1, Math.ceil(operacionesFiltradas.length / REGISTROS_POR_PAGINA));
+  const paginaActual = Math.min(pagina, totalPaginas);
+  const operacionesPaginadas = operacionesFiltradas.slice(
+    (paginaActual - 1) * REGISTROS_POR_PAGINA,
+    paginaActual * REGISTROS_POR_PAGINA
+  );
 
   const hayFiltrosActivos = busqueda || fechaDesde || fechaHasta || estadoFiltro;
   const hayAnuladas = operacionesFiltradas.some(op => (op.estado || '').toUpperCase() === 'ANULADA');
@@ -198,7 +244,7 @@ export function Operaciones() {
         <div className="min-w-0">
           <h1 className="text-xl sm:text-2xl md:text-3xl font-black text-slate-900 dark:text-slate-100 tracking-tight flex items-center gap-2 sm:gap-3">
             <Receipt className="w-6 h-6 sm:w-7 sm:h-7 md:w-8 md:h-8 text-brand-orange dark:text-orange-400 flex-shrink-0" />
-            <span className="truncate">Historial de Operaciones</span>
+            <span className="break-words">Historial de Operaciones</span>
           </h1>
           <p className="hidden sm:block text-sm sm:text-base text-slate-500 dark:text-slate-400 mt-1 sm:mt-2 font-medium">
             Consulta, filtra y exporta todas las ventas registradas en el sistema.
@@ -222,7 +268,7 @@ export function Operaciones() {
               type="text"
               placeholder="Buscar por comprobante o cliente..."
               value={busqueda}
-              onChange={e => setBusqueda(e.target.value)}
+              onChange={e => { setPagina(1); setBusqueda(e.target.value); }}
               className="w-full h-[42px] pl-10 pr-4 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition focus:border-brand-orange focus:ring-2 focus:ring-brand-orange/20 outline-none"
             />
           </div>
@@ -232,6 +278,7 @@ export function Operaciones() {
               fechaDesde={fechaDesde}
               fechaHasta={fechaHasta}
               onChange={({ fechaDesde: newDesde, fechaHasta: newHasta }) => {
+                setPagina(1);
                 setFechaDesde(newDesde);
                 setFechaHasta(newHasta);
               }}
@@ -242,7 +289,7 @@ export function Operaciones() {
             <Filter className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400 dark:text-slate-500" />
             <select
               value={estadoFiltro}
-              onChange={e => setEstadoFiltro(e.target.value)}
+              onChange={e => { setPagina(1); setEstadoFiltro(e.target.value); }}
               className="w-full h-[42px] pl-10 pr-9 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm text-slate-700 dark:text-slate-300 transition focus:border-brand-orange focus:ring-2 focus:ring-brand-orange/20 outline-none appearance-none cursor-pointer"
             >
               <option value="">Todos los estados</option>
@@ -278,7 +325,7 @@ export function Operaciones() {
               <FileText className="w-8 h-8 text-slate-300 dark:text-slate-600" />
               No se encontraron operaciones con los filtros seleccionados.
             </div>
-          ) : operacionesFiltradas.map((op) => {
+          ) : operacionesPaginadas.map((op) => {
             const esAnulada = (op.estado || '').toUpperCase() === 'ANULADA';
             const hayPagoNoEfectivo = Array.isArray(op.pagos) && op.pagos.some((p) => {
               const medio = String(p.medio_pago || p.nombre_medio || '').toLowerCase();
@@ -321,12 +368,16 @@ export function Operaciones() {
 
                 {op.pagos && op.pagos.length > 0 && (
                   <div className="flex flex-wrap gap-1">
-                    {op.pagos.map((pago, i) => (
+                    {obtenerMediosPagoOperacion(op.pagos).map((pago, i) => (
                       <span
                         key={i}
-                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 text-[10px] font-medium ${esAnulada ? 'line-through text-slate-400' : ''}`}
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                          pago.esVale
+                            ? 'bg-violet-100 text-violet-800 dark:bg-violet-950/50 dark:text-violet-300'
+                            : 'bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-300'
+                        } ${esAnulada ? 'line-through text-slate-400' : ''}`}
                       >
-                        {pago.medio_pago || pago.nombre_medio || 'Efectivo'}: S/ {parseFloat(pago.monto).toFixed(2)}
+                        {pago.medio}: S/ {pago.monto.toFixed(2)}
                       </span>
                     ))}
                   </div>
@@ -378,7 +429,7 @@ export function Operaciones() {
                     </div>
                   </td>
                 </tr>
-              ) : operacionesFiltradas.map((op) => {
+              ) : operacionesPaginadas.map((op) => {
                 const esAnulada = (op.estado || '').toUpperCase() === 'ANULADA';
                 const hayPagoNoEfectivo = Array.isArray(op.pagos) && op.pagos.some((p) => {
                   const medio = String(p.medio_pago || p.nombre_medio || '').toLowerCase();
@@ -428,7 +479,7 @@ export function Operaciones() {
                     <td className="p-4">
                       <div className="flex items-center gap-2">
                         <User className="w-5 h-5 text-slate-400 dark:text-slate-500 flex-shrink-0" />
-                        <span className={`text-sm font-medium max-w-[200px] truncate ${esAnulada ? 'text-slate-400' : 'text-slate-900 dark:text-slate-100'}`} title={op.cliente || 'No registrado'}>
+                        <span className={`max-w-[240px] whitespace-normal break-words text-sm font-medium ${esAnulada ? 'text-slate-400' : 'text-slate-900 dark:text-slate-100'}`} title={op.cliente || 'No registrado'}>
                           {op.cliente || 'No registrado'}
                         </span>
                       </div>
@@ -436,11 +487,11 @@ export function Operaciones() {
 
                     <td className="p-4">
                       <div className="flex flex-col gap-1">
-                        {op.pagos && op.pagos.length > 0 ? op.pagos.map((pago, i) => (
+                        {op.pagos && op.pagos.length > 0 ? obtenerMediosPagoOperacion(op.pagos).map((pago, i) => (
                           <div key={i} className="flex items-center gap-1.5">
-                            <CreditCard className={`w-4 h-4 flex-shrink-0 ${esAnulada ? 'text-slate-300 dark:text-slate-600' : 'text-blue-600 dark:text-blue-400'}`} />
-                            <span className={`text-xs font-semibold ${esAnulada ? 'text-slate-400' : 'text-slate-700 dark:text-slate-300'}`}>{pago.medio_pago || pago.nombre_medio || 'Efectivo'}:</span>
-                            <span className={`text-xs font-bold ${esAnulada ? 'text-slate-400 line-through' : 'text-slate-900 dark:text-slate-100'}`}>S/ {parseFloat(pago.monto).toFixed(2)}</span>
+                            <CreditCard className={`w-4 h-4 flex-shrink-0 ${pago.esVale ? 'text-violet-600 dark:text-violet-400' : esAnulada ? 'text-slate-300 dark:text-slate-600' : 'text-blue-600 dark:text-blue-400'}`} />
+                            <span className={`text-xs font-semibold ${pago.esVale ? 'text-violet-700 dark:text-violet-300' : esAnulada ? 'text-slate-400' : 'text-slate-700 dark:text-slate-300'}`}>{pago.medio}:</span>
+                            <span className={`text-xs font-bold ${esAnulada ? 'text-slate-400 line-through' : 'text-slate-900 dark:text-slate-100'}`}>S/ {pago.monto.toFixed(2)}</span>
                           </div>
                         )) : <span className="text-xs text-slate-400 dark:text-slate-500">-</span>}
 
@@ -466,7 +517,7 @@ export function Operaciones() {
                     <td className="p-4 text-center">
                       <button
                         onClick={() => { setSelectedOp(op); setDrawerAbierto(true); }}
-                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 text-xs font-bold transition cursor-pointer"
+                        className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl bg-slate-100 px-4 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-200 dark:bg-slate-700 dark:text-slate-200 dark:hover:bg-slate-600"
                       >
                         <Eye className="h-4 w-4" />
                         Ver Detalle
@@ -478,6 +529,32 @@ export function Operaciones() {
             </tbody>
           </table>
         </div>
+
+        {!loading && operacionesFiltradas.length > 0 && (
+          <div className="flex items-center justify-center gap-3 border-t border-slate-200 bg-white px-3 py-3 dark:border-slate-700 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => setPagina((actual) => Math.max(1, actual - 1))}
+              disabled={paginaActual === 1}
+              className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <ChevronLeft className="h-4 w-4" />
+              Anterior
+            </button>
+            <span className="text-xs font-semibold tabular-nums text-slate-600 dark:text-slate-300">
+              Página {paginaActual} de {totalPaginas}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPagina((actual) => Math.min(totalPaginas, actual + 1))}
+              disabled={paginaActual === totalPaginas}
+              className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              Siguiente
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          </div>
+        )}
 
         {operacionesFiltradas.length > 0 && (
           <div className="p-3 sm:p-4 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row justify-end items-start sm:items-center gap-2 sm:gap-4">
@@ -512,6 +589,15 @@ export function Operaciones() {
           if (opActualizada) {
             setSelectedOp(opActualizada);
           }
+        }}
+        onRegistroActualizado={async (idOperacion) => {
+          const lista = await recargarOperaciones();
+          const opActualizada = lista.find(
+            (o) => Number(o.id_operacion) === Number(idOperacion)
+          );
+          if (!opActualizada) return false;
+          setSelectedOp(opActualizada);
+          return true;
         }}
       />
     </div>

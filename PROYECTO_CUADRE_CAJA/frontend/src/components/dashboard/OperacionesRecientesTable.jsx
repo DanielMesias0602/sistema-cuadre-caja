@@ -1,6 +1,17 @@
 import { Check, Clock, AlertCircle, X, ArrowRight } from 'lucide-react';
+import { esPagoVale } from '../../utils/pago';
 
-export function OperacionesRecientesTable({ operaciones, selectedOpId, onSelectOp }) {
+export function OperacionesRecientesTable({
+  operaciones,
+  totalCount,
+  currentPage,
+  pageSize,
+  onPageChange,
+  selectedOpId,
+  onSelectOp,
+}) {
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+
   const formatCurrency = (val) => {
     const num = Number(val || 0);
     return `S/ ${num.toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -59,6 +70,12 @@ export function OperacionesRecientesTable({ operaciones, selectedOpId, onSelectO
     return "bg-slate-400";
   };
 
+  const firstPage = Math.max(1, Math.min(currentPage - 2, totalPages - 4));
+  const pageNumbers = Array.from(
+    { length: Math.min(5, totalPages) },
+    (_, index) => firstPage + index
+  );
+
   return (
     <div className="bg-blue-50/50 dark:bg-slate-800/50 rounded-2xl border border-blue-100 dark:border-slate-600 shadow-sm dark:shadow-none overflow-hidden">
       {/* HEADER DE LA TABLA */}
@@ -70,7 +87,7 @@ export function OperacionesRecientesTable({ operaciones, selectedOpId, onSelectO
           </p>
         </div>
         <span className="text-[10px] sm:text-xs font-bold text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-900/60 px-2 py-1 sm:px-3 sm:py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 flex-shrink-0 shadow-sm dark:shadow-none">
-          {operaciones.length} reg.
+          Página {currentPage} de {totalPages}
         </span>
       </div>
 
@@ -118,14 +135,14 @@ export function OperacionesRecientesTable({ operaciones, selectedOpId, onSelectO
                         className="inline-flex items-center gap-1.5 px-2 py-1 rounded-full bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-300 text-[10px] font-semibold shadow-sm dark:shadow-none"
                       >
                         <span className={`w-1.5 h-1.5 rounded-full ${getMedioDotColor(pago.medio_pago)}`}></span>
-                        {pago.medio_pago}: {formatCurrency(pago.monto)}
+                        {esPagoVale(pago) ? 'Vale Virtual' : pago.medio_pago}: {formatCurrency(pago.monto)}
                       </span>
                     ))}
                   </div>
                 )}
 
                 <div className="flex items-center justify-between gap-2 mt-3 pt-3 border-t border-slate-100 dark:border-slate-700/50">
-                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-normal break-words">
                     {op.usuario || 'Sistema'}
                   </span>
                   {getStatusBadge(op.estado_operacion)}
@@ -173,7 +190,7 @@ export function OperacionesRecientesTable({ operaciones, selectedOpId, onSelectO
                     <td className="py-3.5 px-5 whitespace-nowrap">
                       <div className="flex flex-col">
                         <span className="font-bold text-slate-900 dark:text-slate-100">{op.fecha}</span>
-                        {op.hora && <span className="text-[10px] font-medium text-slate-400">{op.hora.substring(0, 5)}</span>}
+                        {op.hora && <span className="text-[10px] font-medium text-slate-400">{op.hora}</span>}
                       </div>
                     </td>
 
@@ -206,7 +223,7 @@ export function OperacionesRecientesTable({ operaciones, selectedOpId, onSelectO
                       )}
                     </td>
 
-                    <td className="py-3.5 px-4 font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                    <td className="py-3.5 px-4 font-medium text-slate-600 dark:text-slate-300 whitespace-normal break-words">
                       {op.usuario || 'Sistema'}
                     </td>
 
@@ -236,18 +253,46 @@ export function OperacionesRecientesTable({ operaciones, selectedOpId, onSelectO
       </div>
 
       {/* FOOTER */}
-      <div className="p-3 sm:p-4 border-t border-blue-100 dark:border-slate-700 flex items-center justify-between text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-800">
-        <p>
-          Mostrando <strong className="text-slate-800 dark:text-slate-200">{operaciones.length}</strong> de <strong className="text-slate-800 dark:text-slate-200">{operaciones.length}</strong> operaciones
+      <div className="p-3 sm:p-4 border-t border-blue-100 dark:border-slate-700 flex flex-col items-center justify-center gap-3 text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-800 sm:flex-row sm:justify-between">
+        <p className="text-center">
+          Mostrando <strong className="text-slate-800 dark:text-slate-200">{operaciones.length}</strong> de <strong className="text-slate-800 dark:text-slate-200">{totalCount}</strong> operaciones
         </p>
-        <div className="flex items-center gap-1">
-          <button className="w-6 h-6 flex items-center justify-center rounded border border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-600 cursor-not-allowed" disabled>
+        <div className="flex items-center justify-center gap-2" aria-label="Paginación de operaciones">
+          <button
+            type="button"
+            onClick={() => onPageChange(Math.max(1, currentPage - 1))}
+            disabled={currentPage <= 1}
+            aria-label="Página anterior"
+            className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-slate-200 text-base text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-700"
+          >
             &lt;
           </button>
-          <button className="w-6 h-6 flex items-center justify-center rounded bg-blue-600 text-white font-bold shadow-sm dark:shadow-none">
-            1
-          </button>
-          <button className="w-6 h-6 flex items-center justify-center rounded border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700">
+          {pageNumbers.map((pageNumber) => (
+            <button
+              key={pageNumber}
+              type="button"
+              onClick={() => onPageChange(pageNumber)}
+              aria-current={pageNumber === currentPage ? 'page' : undefined}
+              aria-label={`Página ${pageNumber}`}
+              className={`inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border font-semibold transition ${
+                pageNumber === currentPage
+                  ? 'border-brand-orange bg-orange-50 text-brand-orange dark:bg-orange-950/40 dark:text-orange-300'
+                  : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-700'
+              } ${Math.abs(pageNumber - currentPage) > 1 ? 'hidden md:inline-flex' : ''}`}
+            >
+              {pageNumber}
+            </button>
+          ))}
+          <span className="sr-only" aria-live="polite">
+            Página {currentPage} de {totalPages}
+          </span>
+          <button
+            type="button"
+            onClick={() => onPageChange(Math.min(totalPages, currentPage + 1))}
+            disabled={currentPage >= totalPages}
+            aria-label="Página siguiente"
+            className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-slate-200 text-base text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-700"
+          >
             &gt;
           </button>
         </div>

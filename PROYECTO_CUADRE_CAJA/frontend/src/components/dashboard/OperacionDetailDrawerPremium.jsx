@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Calendar,
   Check,
   CreditCard,
-  Package,
   Receipt,
   X,
   ZoomIn,
@@ -15,8 +14,10 @@ import {
   Clock,
   Upload,
   Pencil,
+  Save,
   LoaderCircle,
   FileText,
+  FilePenLine,
   Banknote,
   Hash,
   Landmark,
@@ -30,6 +31,11 @@ import {
 import api from '../../lib/api';
 import ocrService from '../../services/ocr.service';
 import { useAuth } from '../../hooks/useAuth';
+import {
+  compararReferencias,
+  normalizarReferencia,
+} from '../../utils/referenciaPago';
+import { esPagoEfectivo, esPagoVale } from '../../utils/pago';
 
 function DatoOCR({ icon, label, children }) {
   return (
@@ -50,24 +56,60 @@ function DatoOCR({ icon, label, children }) {
 // ============================================================
 // HELPERS DE VALIDACIÓN CRUZADA (NUEVO)
 // ============================================================
-const normalizarReferencia = (ref) => {
-  if (ref === null || ref === undefined) return '';
-  let s = String(ref).trim().toUpperCase();
-  // Quitar espacios, guiones y ceros iniciales
-  s = s.replace(/[\s-]/g, '');
-  s = s.replace(/^0+/, '');
-  return s;
+const obtenerReferenciaOCR = (datosOcr) => {
+  if (!datosOcr || typeof datosOcr !== 'object') return null;
+  for (const referencia of [
+    datosOcr.referencia_bancaria,
+    datosOcr.numero_operacion,
+    datosOcr.nro_operacion,
+    datosOcr.referencia,
+    datosOcr.operacion,
+  ]) {
+    if (referencia == null) continue;
+    const referenciaNormalizada = String(referencia).trim();
+    if (referenciaNormalizada) return referenciaNormalizada;
+  }
+  return null;
 };
+
+const obtenerDatosOCR = (evidencia) => {
+  const datos = evidencia?.datos_ocr;
+  if (typeof datos === 'string') {
+    try {
+      const datosParseados = JSON.parse(datos);
+      return datosParseados && typeof datosParseados === 'object' && !Array.isArray(datosParseados)
+        ? datosParseados
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  return datos && typeof datos === 'object' && !Array.isArray(datos) ? datos : {};
+};
+
+const obtenerDepositoOCR = (datosOCR, indicePago) => (
+  Array.isArray(datosOCR?.depositos_detectados)
+    ? datosOCR.depositos_detectados[indicePago] || null
+    : null
+);
 
 const compararMontos = (montoPago, montoEvidencia) => {
   const p = Number(montoPago);
   const e = Number(montoEvidencia);
   if (!Number.isFinite(p) || !Number.isFinite(e)) return false;
-  // Tolerancia de ±1 sol por redondeo
-  return Math.abs(p - e) <= 1;
+  const pagoEnCentimos = Math.round((p + Number.EPSILON) * 100);
+  const evidenciaEnCentimos = Math.round((e + Number.EPSILON) * 100);
+  return pagoEnCentimos === evidenciaEnCentimos;
 };
 
-const evaluarPago = (pago, evidenciaEmpresa) => {
+const esPagoVerificadoManualmente = (pago) => {
+  const estado = String(pago?.estado || '').toUpperCase();
+  const observacion = String(pago?.observacion || '').toLowerCase();
+  return ['VERIFICADO', 'VERIFICADA', 'COMPLETADO'].includes(estado) ||
+    observacion.includes('validación manual');
+};
+
+const evaluarPago = (pago, evidenciaEmpresa, depositoOCR = null) => {
   const medio = String(pago?.medio_pago || pago?.nombre_medio || '').trim();
   const medioLower = medio.toLowerCase();
 
@@ -76,9 +118,39 @@ const evaluarPago = (pago, evidenciaEmpresa) => {
     return { estado: 'EFECTIVO', color: 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700', icono: 'info', mensaje: 'Se verifica en el cierre de caja' };
   }
 
-  const pagoVerificadoManualmente =
-    ['VERIFICADO', 'VERIFICADA', 'COMPLETADO'].includes(String(pago?.estado || '').toUpperCase()) &&
-    String(pago?.observacion || '').includes('Validación manual: referencias distintas, monto coincide');
+  const pagoVerificadoManualmente = esPagoVerificadoManualmente(pago);
+
+  // Sin evidencia empresa
+  if (!evidenciaEmpresa && !depositoOCR) {
+    if (pagoVerificadoManualmente) {
+      return {
+        estado: 'VERIFICADO',
+        color: 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/60',
+        icono: 'check',
+        mensaje: 'Validación manual aprobada por el administrador',
+      };
+    }
+    return { estado: 'SIN_EVIDENCIA', color: 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700', icono: 'info', mensaje: 'Sin evidencia de empresa registrada' };
+  }
+
+  // Extraer datos del OCR de la evidencia empresa
+  const datosOcr = obtenerDatosOCR(evidenciaEmpresa);
+  const refEmpresa = depositoOCR
+    ? obtenerReferenciaOCR(depositoOCR)
+    : obtenerReferenciaOCR(datosOcr);
+  const montoEmpresa = depositoOCR ? depositoOCR.monto ?? null : datosOcr.monto ?? null;
+
+  const refPago = pago?.referencia || null;
+
+  const refCoincide = compararReferencias(refPago, refEmpresa) === 'COINCIDE';
+  const normRefPago = normalizarReferencia(refPago);
+  const normRefEmpresa = normalizarReferencia(refEmpresa);
+  const montoCoincide = compararMontos(pago?.monto, montoEmpresa);
+
+  if (refCoincide && montoCoincide) {
+    return { estado: 'COINCIDE', color: 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/60', icono: 'check', mensaje: 'Monto y referencia coinciden' };
+  }
+
   if (pagoVerificadoManualmente) {
     return {
       estado: 'VERIFICADO',
@@ -88,31 +160,10 @@ const evaluarPago = (pago, evidenciaEmpresa) => {
     };
   }
 
-  // Sin evidencia empresa
-  if (!evidenciaEmpresa) {
-    return { estado: 'SIN_EVIDENCIA', color: 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700', icono: 'info', mensaje: 'Sin evidencia de empresa registrada' };
-  }
-
-  // Extraer datos del OCR de la evidencia empresa
-  const datosOcr = evidenciaEmpresa.datos_ocr || {};
-  const refEmpresa = datosOcr.referencia_bancaria || datosOcr.numero_operacion || null;
-  const montoEmpresa = datosOcr.monto ?? null;
-
-  const refPago = pago?.referencia || null;
-
-  const normRefPago = normalizarReferencia(refPago);
-  const normRefEmpresa = normalizarReferencia(refEmpresa);
-
-  const refCoincide = normRefPago && normRefEmpresa && normRefPago === normRefEmpresa;
-  const montoCoincide = compararMontos(pago?.monto, montoEmpresa);
-
-  if (refCoincide && montoCoincide) {
-    return { estado: 'COINCIDE', color: 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/60', icono: 'check', mensaje: 'Monto y referencia coinciden' };
-  }
-
   if (montoCoincide && !refCoincide) {
     return {
       estado: 'REVISION_MANUAL',
+      etiqueta: 'NO COINCIDEN (REQUIERE VALIDACIÓN)',
       color: 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800/60',
       icono: 'alert',
       mensaje: 'Monto coincide, pero las referencias son distintas. Requiere validación manual.',
@@ -136,7 +187,7 @@ const BadgeEstado = ({ evaluacion }) => {
   return (
     <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[10px] font-bold ${evaluacion.color}`}>
       <Icon className="h-3 w-3" />
-      {evaluacion.estado.replace('_', ' ')}
+      {evaluacion.etiqueta || evaluacion.estado.replace('_', ' ')}
     </span>
   );
 };
@@ -309,7 +360,7 @@ function EvidenciaEmpresaPagoForm({
           {!procesandoOcr && ocr && (
             <div className="mb-3 rounded-xl border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-800 p-3">
               <h5 className="mb-2 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">Datos extraídos por OCR</h5>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {ocr.monto != null && <DatoOCR icon={<Banknote className="h-3.5 w-3.5 text-emerald-500" />} label="Monto">{formatPEN(ocr.monto)}</DatoOCR>}
                 {ocr.fecha_operacion && <DatoOCR icon={<Calendar className="h-3.5 w-3.5 text-blue-500" />} label="Fecha">{ocr.fecha_operacion}</DatoOCR>}
                 {(ocr.referencia_bancaria || ocr.numero_operacion) && <DatoOCR icon={<Hash className="h-3.5 w-3.5 text-purple-500" />} label="N.º operación">{ocr.referencia_bancaria || ocr.numero_operacion}</DatoOCR>}
@@ -339,7 +390,12 @@ function EvidenciaEmpresaPagoForm({
 // ============================================================
 // COMPONENTE PRINCIPAL
 // ============================================================
-export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida }) {
+export function OperacionDetailDrawerPremium({
+  op,
+  onClose,
+  onEvidenciaSubida,
+  onRegistroActualizado,
+}) {
   const { user } = useAuth();
   const esAdmin = user?.id_rol === 1 || user?.rol?.toUpperCase() === 'ADMINISTRADOR';
   const open = op !== null;
@@ -350,6 +406,7 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
   const [freshOperation, setFreshOperation] = useState(null);
   const [operationLoadError, setOperationLoadError] = useState(null);
   const [operationRefreshKey, setOperationRefreshKey] = useState(0);
+  const operationLoadRequestRef = useRef(0);
 
   const [isImageOpen, setIsImageOpen] = useState(false);
   const [selectedImageUrl, setSelectedImageUrl] = useState(null);
@@ -361,12 +418,63 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
   const [pagoAReemplazar, setPagoAReemplazar] = useState(null);
   const [pagoEnValidacion, setPagoEnValidacion] = useState(null);
   const [errorValidacionManual, setErrorValidacionManual] = useState(null);
+  const [modalEdicionAbierto, setModalEdicionAbierto] = useState(false);
+  const [guardandoRegistro, setGuardandoRegistro] = useState(false);
+  const [errorEdicionRegistro, setErrorEdicionRegistro] = useState(null);
+  const [modalComprobanteAbierto, setModalComprobanteAbierto] = useState(false);
+  const [guardandoComprobante, setGuardandoComprobante] = useState(false);
+  const [errorEdicionComprobante, setErrorEdicionComprobante] = useState(null);
+  const [formularioComprobante, setFormularioComprobante] = useState({
+    tipo_comprobante: '',
+    serie: '',
+    numero: '',
+    fecha: '',
+    hora: '',
+    cliente: '',
+    vendedor: '',
+  });
+  const [mediosPagoDisponibles, setMediosPagoDisponibles] = useState([]);
+  const [pagosEdicion, setPagosEdicion] = useState([]);
+  const [formularioEdicionRegistro, setFormularioEdicionRegistro] = useState({
+    monto_comprobante: '',
+    id_pago: '',
+    monto_pago: '',
+    id_medio_pago: '',
+    referencia_bancaria: '',
+    observacion: '',
+  });
 
   const idOperacion = Number(
     initialOpData?.id_operacion ??
     initialOpData?.idOperacion ??
     initialOpData?.operacion?.id_operacion
   );
+  const cargarOperacionActualizada = useCallback(async () => {
+    const [operationResponse, paymentsResponse, evidenceResponse] = await Promise.all([
+      api.get(`/operaciones/${idOperacion}`),
+      api.get(`/pagos/operacion/${idOperacion}`),
+      api.get(`/evidencias/operacion/${idOperacion}`),
+    ]);
+    const operationData = operationResponse.data?.data || operationResponse.data;
+    const paymentsData = paymentsResponse.data?.data || paymentsResponse.data;
+    const evidenceData = evidenceResponse.data?.data || evidenceResponse.data;
+    if (!Array.isArray(paymentsData)) {
+      throw new Error('La respuesta de pagos no tiene el formato esperado.');
+    }
+    if (!Array.isArray(evidenceData)) {
+      throw new Error('La respuesta de evidencias no tiene el formato esperado.');
+    }
+
+    return {
+      ...(op || lastOperation || {}),
+      ...operationData,
+      evidencias: evidenceData,
+      pagos: paymentsData.map((payment) => ({
+        ...payment,
+        referencia: payment.referencia ?? payment.referencia_bancaria,
+      })),
+    };
+  }, [idOperacion, lastOperation, op]);
   const opData = freshOperation?.id === idOperacion
     ? freshOperation.data
     : initialOpData;
@@ -397,42 +505,27 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
     if (!open || !Number.isFinite(idOperacion)) return undefined;
 
     let active = true;
-    const cargarOperacionActualizada = async () => {
+    const requestId = ++operationLoadRequestRef.current;
+    const refrescarOperacion = async () => {
       setOperationLoadError(null);
       try {
-        const [operationResponse, paymentsResponse] = await Promise.all([
-          api.get(`/operaciones/${idOperacion}`),
-          api.get(`/pagos/operacion/${idOperacion}`),
-        ]);
-        const operationData = operationResponse.data?.data || operationResponse.data;
-        const paymentsData = paymentsResponse.data?.data || paymentsResponse.data;
-        if (!Array.isArray(paymentsData)) {
-          throw new Error('La respuesta de pagos no tiene el formato esperado.');
-        }
-        const data = {
-          ...(op || {}),
-          ...operationData,
-          pagos: paymentsData.map((payment) => ({
-            ...payment,
-            referencia: payment.referencia ?? payment.referencia_bancaria,
-          })),
-        };
-        if (active) {
+        const data = await cargarOperacionActualizada();
+        if (active && requestId === operationLoadRequestRef.current) {
           setFreshOperation({ id: idOperacion, data });
         }
       } catch (error) {
         console.error('Error al actualizar los pagos de la operación:', error);
-        if (active) {
+        if (active && requestId === operationLoadRequestRef.current) {
           setOperationLoadError('No se pudieron actualizar los pagos de esta operación.');
         }
       }
     };
 
-    void cargarOperacionActualizada();
+    void refrescarOperacion();
     return () => {
       active = false;
     };
-  }, [open, idOperacion, op, operationRefreshKey]);
+  }, [open, idOperacion, cargarOperacionActualizada, operationRefreshKey]);
 
   useEffect(() => {
     if (!open) return;
@@ -445,6 +538,10 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
           setVisorEsPreview(false);
           setArchivoVisorPreview(null);
           setZoom(false);
+        } else if (modalComprobanteAbierto && !guardandoComprobante) {
+          setModalComprobanteAbierto(false);
+        } else if (modalEdicionAbierto && !guardandoRegistro) {
+          setModalEdicionAbierto(false);
         } else {
           onClose();
         }
@@ -461,7 +558,15 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
       document.body.style.overflow = previousOverflow;
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, onClose, isImageOpen]);
+  }, [
+    open,
+    onClose,
+    isImageOpen,
+    modalComprobanteAbierto,
+    guardandoComprobante,
+    modalEdicionAbierto,
+    guardandoRegistro,
+  ]);
 
   if (!opData) return null;
 
@@ -526,6 +631,9 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
     dataComprobante.tipo_comprobante || opData.tipo_comprobante || 'DOC';
   const serieComp = dataComprobante.serie || opData.serie || '';
   const numComp = dataComprobante.numero || opData.numero || '';
+  const idComprobante = Number(
+    dataComprobante.id_comprobante ?? opData.id_comprobante
+  );
 
   const comprobante = `${tipoComp} ${serieComp ? `${serieComp}-` : ''}${numComp}`;
 
@@ -536,23 +644,47 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
 
   const cliente = dataComprobante.cliente || opData.cliente || 'No registrado';
   const vendedor = dataComprobante.vendedor || opData.vendedor || '-';
-  const fecha = dataComprobante.fecha || opData.fecha || '';
+  const fecha = dataComprobante.fecha_comprobante ||
+    dataComprobante.fecha ||
+    opData.fecha_comprobante ||
+    opData.fecha ||
+    '';
   const hora = dataComprobante.hora || opData.hora || '';
 
   const opGravada = dataComprobante.op_gravada ?? opData.op_gravada;
   const igv = dataComprobante.igv ?? opData.igv;
-
-  let rawItems = opData.items || dataComprobante.items;
-
-  if (typeof rawItems === 'string') {
-    try {
-      rawItems = JSON.parse(rawItems);
-    } catch {
-      rawItems = [];
-    }
-  }
-
-  const items = Array.isArray(rawItems) ? rawItems : [];
+  const totalNumerico = montoFinal == null || String(montoFinal).trim() === ''
+    ? null
+    : Number(montoFinal);
+  const opGravadaNumerica = opGravada == null || String(opGravada).trim() === ''
+    ? null
+    : Number(opGravada);
+  const igvNumerico = igv == null || String(igv).trim() === ''
+    ? null
+    : Number(igv);
+  const baseYTotalValidos = opGravadaNumerica !== null &&
+    Number.isFinite(opGravadaNumerica) &&
+    opGravadaNumerica >= 0 &&
+    totalNumerico !== null &&
+    Number.isFinite(totalNumerico) &&
+    totalNumerico >= opGravadaNumerica;
+  const igvCalculadoDesdeTotal = baseYTotalValidos
+    ? Math.round((totalNumerico - opGravadaNumerica + Number.EPSILON) * 100) / 100
+    : null;
+  const igvCalculadoDesdeTotalBruto = totalNumerico !== null &&
+    Number.isFinite(totalNumerico) &&
+    totalNumerico >= 0
+    ? Math.round((totalNumerico * 0.18 / 1.18 + Number.EPSILON) * 100) / 100
+    : null;
+  const igvVisualizado = Number.isFinite(igvNumerico) &&
+    igvNumerico > 0 &&
+    (opGravadaNumerica === null ||
+      !Number.isFinite(opGravadaNumerica) ||
+      igvNumerico !== opGravadaNumerica)
+    ? igvNumerico
+    : (igvCalculadoDesdeTotal > 0
+      ? igvCalculadoDesdeTotal
+      : igvCalculadoDesdeTotalBruto ?? igv);
 
   const pagos = Array.isArray(opData.pagos)
     ? opData.pagos
@@ -670,39 +802,77 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
   const handleEvidenciaPagoSubida = async (evidencia, pago, tipoEvidencia) => {
     setPagoAReemplazar(null);
     if (evidencia && typeof evidencia === 'object' && evidencia.storage_key) {
-      setEvidenciasLocales((actuales) => [...actuales, evidencia]);
+      setEvidenciasLocales((actuales) => [
+        ...actuales.filter(
+          (actual) => String(actual.id_evidencia) !== String(evidencia.id_evidencia)
+        ),
+        evidencia,
+      ]);
     }
 
-    if (evidencia?.id_evidencia != null) {
-      setFreshOperation((actual) => {
-        if (actual?.id !== idOperacion) return actual;
-        const verificacionesActuales = Array.isArray(actual.data.verificaciones)
-          ? actual.data.verificaciones
-          : [];
-        const existe = verificacionesActuales.some(
-          (item) => String(item.id_pago) === String(pago.id_pago)
-        );
-        const verificacionesActualizadas = existe
+    const campoIdEvidencia = tipoEvidencia === 'EMPRESA'
+      ? 'id_evidencia_empresa'
+      : 'id_evidencia_cliente';
+    const requestId = ++operationLoadRequestRef.current;
+    setFreshOperation((actual) => {
+      const datosActuales = actual?.id === idOperacion
+        ? actual.data
+        : initialOpData;
+      if (!datosActuales) return actual;
+
+      const verificacionesActuales = Array.isArray(datosActuales.verificaciones)
+        ? datosActuales.verificaciones
+        : [];
+      const existe = verificacionesActuales.some(
+        (item) => String(item.id_pago) === String(pago.id_pago)
+      );
+      const verificacionesActualizadas = evidencia?.id_evidencia == null
+        ? verificacionesActuales
+        : existe
           ? verificacionesActuales.map((item) => (
             String(item.id_pago) === String(pago.id_pago)
-            ? {
-              ...item,
-              [tipoEvidencia === 'EMPRESA' ? 'id_evidencia_empresa' : 'id_evidencia_cliente']: evidencia.id_evidencia,
-            }
-            : item
+              ? { ...item, [campoIdEvidencia]: evidencia.id_evidencia }
+              : item
           ))
           : [...verificacionesActuales, {
             id_pago: pago.id_pago,
-            [tipoEvidencia === 'EMPRESA' ? 'id_evidencia_empresa' : 'id_evidencia_cliente']: evidencia.id_evidencia,
+            [campoIdEvidencia]: evidencia.id_evidencia,
           }];
-        return {
-          ...actual,
-          data: { ...actual.data, verificaciones: verificacionesActualizadas },
-        };
-      });
+      const evidenciasActuales = Array.isArray(datosActuales.evidencias)
+        ? datosActuales.evidencias
+        : [];
+      const evidenciasActualizadas = evidencia?.id_evidencia == null
+        ? evidenciasActuales
+        : [
+          ...evidenciasActuales.filter(
+            (item) => String(item.id_evidencia) !== String(evidencia.id_evidencia)
+          ),
+          evidencia,
+        ];
+
+      return {
+        id: idOperacion,
+        data: {
+          ...datosActuales,
+          evidencias: evidenciasActualizadas,
+          verificaciones: verificacionesActualizadas,
+        },
+      };
+    });
+
+    setOperationLoadError(null);
+    try {
+      const operacionActualizada = await cargarOperacionActualizada();
+      if (requestId === operationLoadRequestRef.current) {
+        setFreshOperation({ id: idOperacion, data: operacionActualizada });
+      }
+    } catch (error) {
+      console.error('Error al actualizar los datos después de subir evidencia:', error);
+      if (requestId === operationLoadRequestRef.current) {
+        setOperationLoadError('La evidencia se guardó, pero no se pudieron actualizar los datos. Intenta recargar la operación.');
+      }
     }
 
-    setOperationRefreshKey((actual) => actual + 1);
     setMensajeEvidencia(`Evidencia ${tipoEvidencia === 'CLIENTE' ? 'del cliente' : 'de la empresa'} registrada y asociada al pago.`);
 
     if (typeof onEvidenciaSubida === 'function') {
@@ -758,6 +928,161 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
     return String(selectedImageUrl || '').toLowerCase().includes('.pdf');
   })();
 
+  const abrirEdicionRegistro = async () => {
+    setErrorEdicionRegistro(null);
+    try {
+      const [mediosResponse, pagosResponse] = await Promise.all([
+        api.get('/medios-pago'),
+        api.get(`/pagos/operacion/${idOperacion}`),
+      ]);
+      const medios = mediosResponse.data?.data || mediosResponse.data || [];
+      const pagosActualizados = pagosResponse.data?.data || pagosResponse.data;
+      if (!Array.isArray(medios)) {
+        throw new Error('No se pudo obtener la lista de medios de pago.');
+      }
+      if (!Array.isArray(pagosActualizados)) {
+        throw new Error('No se pudo obtener la lista completa de pagos de esta operación.');
+      }
+      const pagosNormalizados = pagosActualizados.map((pago) => ({
+        ...pago,
+        referencia: pago.referencia ?? pago.referencia_bancaria,
+      }));
+      const pagosEditables = pagosNormalizados.filter((pago) =>
+        String(pago.estado || '').toUpperCase() !== 'ANULADO'
+      );
+      if (pagosEditables.length === 0) {
+        throw new Error('Esta operación no tiene pagos editables.');
+      }
+      const pagoInicial = pagosEditables[0];
+      setMediosPagoDisponibles(medios);
+      setPagosEdicion(pagosNormalizados);
+      setFormularioEdicionRegistro({
+        monto_comprobante: String(montoFinal ?? ''),
+        id_pago: pagoInicial ? String(pagoInicial.id_pago) : '',
+        monto_pago: pagoInicial ? String(pagoInicial.monto ?? '') : '',
+        id_medio_pago: pagoInicial ? String(pagoInicial.id_medio_pago ?? '') : '',
+        referencia_bancaria: String(
+          pagoInicial?.referencia_bancaria ?? pagoInicial?.referencia ?? ''
+        ),
+        observacion: String(pagoInicial?.observacion ?? ''),
+      });
+      setModalEdicionAbierto(true);
+    } catch (error) {
+      setErrorEdicionRegistro(
+        error.response?.data?.message || error.message || 'No se pudo preparar la edición.'
+      );
+    }
+  };
+
+  const abrirEdicionComprobante = () => {
+    setErrorEdicionComprobante(null);
+    setFormularioComprobante({
+      tipo_comprobante: String(dataComprobante.tipo_comprobante || opData.tipo_comprobante || ''),
+      serie: String(dataComprobante.serie || opData.serie || ''),
+      numero: String(dataComprobante.numero || opData.numero || ''),
+      fecha: String(
+        dataComprobante.fecha_comprobante ||
+        dataComprobante.fecha ||
+        opData.fecha_comprobante ||
+        opData.fecha ||
+        ''
+      ).slice(0, 10),
+      hora: String(dataComprobante.hora || opData.hora || ''),
+      cliente: String(dataComprobante.cliente ?? opData.cliente ?? ''),
+      vendedor: String(dataComprobante.vendedor ?? opData.vendedor ?? ''),
+    });
+    setModalComprobanteAbierto(true);
+  };
+
+  const guardarEdicionComprobante = async (event) => {
+    event.preventDefault();
+    setErrorEdicionComprobante(null);
+    if (!Number.isSafeInteger(idComprobante) || idComprobante <= 0) {
+      setErrorEdicionComprobante('No se encontró un identificador válido para el comprobante.');
+      return;
+    }
+
+    setGuardandoComprobante(true);
+    try {
+      const response = await api.put(`/comprobantes/${idComprobante}`, {
+        tipo_comprobante: formularioComprobante.tipo_comprobante.trim(),
+        serie: formularioComprobante.serie.trim(),
+        numero: formularioComprobante.numero.trim(),
+        fecha: formularioComprobante.fecha,
+        hora: formularioComprobante.hora || null,
+        cliente: formularioComprobante.cliente.trim() || null,
+        vendedor: formularioComprobante.vendedor.trim() || null,
+      });
+      if (!response.data?.data?.id_comprobante) {
+        throw new Error('El servidor no devolvió el comprobante actualizado.');
+      }
+
+      const operacionRefrescada = await cargarOperacionActualizada();
+      setFreshOperation({ id: idOperacion, data: operacionRefrescada });
+
+      const refrescoCorrecto = await onRegistroActualizado?.(idOperacion);
+      if (refrescoCorrecto === false) {
+        throw new Error('El comprobante se guardó, pero no se pudo actualizar la operación en la tabla.');
+      }
+      setModalComprobanteAbierto(false);
+    } catch (error) {
+      setErrorEdicionComprobante(
+        error.response?.data?.message || error.message || 'No se pudieron guardar los cambios del comprobante.'
+      );
+    } finally {
+      setGuardandoComprobante(false);
+    }
+  };
+
+  const cambiarPagoEdicion = (idPago) => {
+    const pagoSeleccionado = pagosEdicion.find((pago) => String(pago.id_pago) === String(idPago));
+    setFormularioEdicionRegistro((actual) => ({
+      ...actual,
+      id_pago: idPago,
+      monto_pago: String(pagoSeleccionado?.monto ?? ''),
+      id_medio_pago: String(pagoSeleccionado?.id_medio_pago ?? ''),
+      referencia_bancaria: String(
+        pagoSeleccionado?.referencia_bancaria ?? pagoSeleccionado?.referencia ?? ''
+      ),
+      observacion: String(pagoSeleccionado?.observacion ?? ''),
+    }));
+  };
+
+  const guardarEdicionRegistro = async (event) => {
+    event.preventDefault();
+    setErrorEdicionRegistro(null);
+    setGuardandoRegistro(true);
+    try {
+      const response = await api.put(`/operaciones/${idOperacion}/registro`, {
+        monto_comprobante: Number(formularioEdicionRegistro.monto_comprobante),
+        id_pago: Number(formularioEdicionRegistro.id_pago),
+        monto_pago: Number(formularioEdicionRegistro.monto_pago),
+        id_medio_pago: Number(formularioEdicionRegistro.id_medio_pago),
+        referencia_bancaria: formularioEdicionRegistro.referencia_bancaria.trim() || null,
+        observacion: formularioEdicionRegistro.observacion.trim() || null,
+      });
+      const resultado = response.data?.data;
+      if (!resultado?.pago || !resultado?.operacion) {
+        throw new Error('El servidor guardó una respuesta incompleta al actualizar el registro.');
+      }
+
+      const operacionRefrescada = await cargarOperacionActualizada();
+      setFreshOperation({ id: idOperacion, data: operacionRefrescada });
+
+      const refrescoCorrecto = await onRegistroActualizado?.(idOperacion);
+      if (refrescoCorrecto === false) {
+        throw new Error('El registro se guardó, pero no se pudo actualizar la tabla de operaciones.');
+      }
+      setModalEdicionAbierto(false);
+    } catch (error) {
+      setErrorEdicionRegistro(
+        error.response?.data?.message || error.message || 'No se pudieron guardar los cambios.'
+      );
+    } finally {
+      setGuardandoRegistro(false);
+    }
+  };
+
   return (
     <div
       className={`fixed inset-0 z-50 ${open ? '' : 'pointer-events-none'}`}
@@ -773,10 +1098,10 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
         role="dialog"
         aria-modal="true"
         aria-label="Detalle de operación"
-        className={`absolute inset-y-0 right-0 flex w-full max-w-[500px] flex-col bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-2xl shadow-slate-900/20 dark:shadow-black/60 border-l dark:border-slate-700 transition-transform duration-300 ease-out ${open ? 'translate-x-0' : 'translate-x-full'
+        className={`absolute inset-y-0 right-0 flex w-full max-w-[500px] flex-col border-l bg-white text-slate-900 shadow-2xl shadow-slate-900/20 transition-transform duration-300 ease-out dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:shadow-black/60 ${open ? 'translate-x-0' : 'translate-x-full'
           }`}
       >
-        <header className="border-b border-slate-100 dark:border-slate-700 px-6 pb-6 pt-5 sm:px-8 bg-white dark:bg-slate-800">
+        <header className="shrink-0 border-b border-slate-100 bg-white px-4 pb-4 pt-4 dark:border-slate-700 dark:bg-slate-800 sm:px-8 sm:pb-6 sm:pt-5">
           <div className="flex items-center justify-between">
             <span
               className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ring-inset ${isPagada
@@ -792,7 +1117,7 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
               ref={closeRef}
               type="button"
               onClick={onClose}
-              className="rounded-lg p-2 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-700 dark:hover:text-slate-200 transition-colors focus-visible:outline-2 focus-visible:outline-brand-orange"
+              className="inline-flex h-11 w-11 items-center justify-center rounded-lg p-2 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-brand-orange dark:hover:bg-slate-700 dark:hover:text-slate-200"
             >
               <X className="h-5 w-5" />
               <span className="sr-only">Cerrar panel</span>
@@ -817,9 +1142,29 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
           <p className="mt-1 text-4xl font-black tracking-tight text-brand-orange dark:text-orange-400 tabular-nums">
             {formatPEN(montoFinal)}
           </p>
+          {esAdmin && (
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={abrirEdicionRegistro}
+                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-brand-orange/30 bg-orange-50 px-4 py-2 text-sm font-bold text-brand-orange transition hover:bg-orange-100 dark:border-orange-800/60 dark:bg-orange-950/30 dark:text-orange-300 dark:hover:bg-orange-950/60"
+              >
+                <Pencil className="h-4 w-4" />
+                Editar Registro
+              </button>
+              <button
+                type="button"
+                onClick={abrirEdicionComprobante}
+                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-bold text-blue-700 transition hover:bg-blue-100 dark:border-blue-800/60 dark:bg-blue-950/30 dark:text-blue-300 dark:hover:bg-blue-950/60"
+              >
+                <FilePenLine className="h-4 w-4" />
+                Editar Comprobante
+              </button>
+            </div>
+          )}
         </header>
 
-        <div className="flex-1 overflow-y-auto bg-slate-50/60 dark:bg-slate-900/60 px-6 py-6 sm:px-8">
+        <div className="min-h-0 flex-1 overflow-y-auto bg-slate-50/60 px-4 py-4 dark:bg-slate-900/60 sm:px-8 sm:py-6">
           <div className="flex flex-col gap-6">
             <section className="rounded-xl border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-800 shadow-sm dark:shadow-none">
               <dl className="grid grid-cols-2 gap-x-6 gap-y-5 p-5">
@@ -866,7 +1211,7 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
                   <div className="flex items-center justify-between">
                     <dt className="text-slate-500 dark:text-slate-400">IGV (18%)</dt>
                     <dd className="font-medium text-slate-700 dark:text-slate-300 tabular-nums">
-                      {formatPEN(igv)}
+                      {formatPEN(igvVisualizado)}
                     </dd>
                   </div>
 
@@ -992,25 +1337,54 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
                   Validación de Pagos
                 </h3>
                 <p className="mb-4 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                  Comparación automática entre los pagos registrados y los datos extraídos de la evidencia de la empresa.
+                  Comparación automática entre los pagos registrados y los datos OCR de las evidencias del cliente y de la empresa.
                 </p>
 
                 <ul className="flex flex-col gap-3">
                   {pagos.map((pago, idx) => {
                     const evidenciaEmpresaPago = buscarEvidenciaDePago(pago, 'EMPRESA');
                     const evidenciaClientePago = buscarEvidenciaDePago(pago, 'CLIENTE');
-                    const datosOcrCliente = evidenciaClientePago?.datos_ocr || {};
+                    const datosOcrCliente = obtenerDatosOCR(evidenciaClientePago);
+                    const depositoOCR = obtenerDepositoOCR(datosOcrCliente, idx);
+                    const referenciaDepositoOCR = obtenerReferenciaOCR(depositoOCR);
+                    const referenciaClienteOCR = depositoOCR
+                      ? referenciaDepositoOCR
+                      : obtenerReferenciaOCR(datosOcrCliente);
                     const pagoParaEvaluacion = {
                       ...pago,
-                      referencia: pago?.referencia
-                        || datosOcrCliente.referencia_bancaria
-                        || datosOcrCliente.numero_operacion
-                        || null,
+                      referencia: referenciaClienteOCR || pago?.referencia || null,
                     };
-                    const evaluacion = evaluarPago(pagoParaEvaluacion, evidenciaEmpresaPago);
-                    const datosOcr = evidenciaEmpresaPago?.datos_ocr || {};
-                    const refEmpresa = datosOcr.referencia_bancaria || datosOcr.numero_operacion || null;
-                    const montoEmpresa = datosOcr.monto ?? null;
+                    const evaluacion = evaluarPago(
+                      pagoParaEvaluacion,
+                      evidenciaEmpresaPago,
+                      depositoOCR
+                    );
+                    const esVale = esPagoVale(pago);
+                    const pagoVerificado = evaluacion.estado === 'VERIFICADO' ||
+                      esPagoVerificadoManualmente(pago);
+                    const omitirAlertaDiscrepancia = pagoVerificado || esVale;
+                    const datosOcr = obtenerDatosOCR(evidenciaEmpresaPago);
+                    const refEmpresa = depositoOCR
+                      ? referenciaDepositoOCR
+                      : obtenerReferenciaOCR(datosOcr);
+                    const montoEmpresa = depositoOCR
+                      ? depositoOCR.monto ?? null
+                      : datosOcr.monto ?? null;
+                    const montosOcr = (depositoOCR
+                      ? [{
+                        tipo: 'deposito',
+                        etiqueta: `Depósito #${idx + 1} del voucher`,
+                        monto: depositoOCR.monto,
+                      }]
+                      : [
+                        { tipo: 'empresa', etiqueta: 'Evidencia de empresa', monto: montoEmpresa },
+                        { tipo: 'cliente', etiqueta: 'Evidencia del cliente', monto: datosOcrCliente.monto },
+                      ]).filter(({ monto }) => (
+                        monto !== null &&
+                        monto !== undefined &&
+                        String(monto).trim() !== '' &&
+                        Number.isFinite(Number(monto))
+                      ));
                     const refPago = pagoParaEvaluacion.referencia;
 
                     return (
@@ -1018,7 +1392,7 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
                         <div className="flex items-center justify-between gap-2 mb-2">
                           <div className="min-w-0">
                             <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                              {pago.medio_pago || pago.nombre_medio || 'Efectivo'}
+                              {esVale ? 'Vale Virtual' : pago.medio_pago || pago.nombre_medio || 'Efectivo'}
                             </p>
                             <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                               {formatPEN(pago.monto)}
@@ -1052,18 +1426,57 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
 
                         {evaluacion.estado !== 'EFECTIVO' && montoEmpresa != null && (
                           <div className="mt-2 pt-2 border-t border-slate-200 dark:border-slate-600 flex items-center justify-between">
-                            <p className="text-[10px] uppercase font-bold text-slate-400 dark:text-slate-500">Monto evidencia empresa</p>
+                            <p className="text-[10px] uppercase font-bold text-slate-400 dark:text-slate-500">
+                              {depositoOCR ? 'Monto del depósito' : 'Monto evidencia empresa'}
+                            </p>
                             <p className="text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
                               {formatPEN(montoEmpresa)}
                             </p>
                           </div>
                         )}
 
+                        {evaluacion.estado !== 'EFECTIVO' && montosOcr.map(({ tipo, etiqueta, monto }) => {
+                          const montoCoincide = compararMontos(pago.monto, monto);
+                          const mostrarComoCorregido = !montoCoincide && omitirAlertaDiscrepancia;
+                          const esDiscrepancia = !montoCoincide && !omitirAlertaDiscrepancia;
+                          return (
+                            <div
+                              key={`${tipo}-${pago.id_pago}`}
+                              role={esDiscrepancia ? 'alert' : 'status'}
+                              className={`mt-2 rounded-lg border p-3 ${
+                                montoCoincide || mostrarComoCorregido
+                                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                  : 'border-red-300 bg-red-50 text-red-800 dark:border-red-800/70 dark:bg-red-950/40 dark:text-red-300'
+                              }`}
+                            >
+                              <div className="flex items-start gap-2">
+                                {!esDiscrepancia ? (
+                                  <CheckCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                                ) : (
+                                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                                )}
+                                <div className="min-w-0">
+                                  <p className="text-xs font-bold">
+                                    {montoCoincide
+                                      ? 'Monto coincide'
+                                      : mostrarComoCorregido
+                                        ? `Monto corregido manualmente (OCR original: ${formatPEN(monto)})`
+                                        : `ALERTA: Discrepancia de monto. El pago registrado es ${formatPEN(pago.monto)} pero la evidencia muestra ${formatPEN(monto)}.`}
+                                  </p>
+                                  <p className="mt-1 text-[11px] opacity-80">{etiqueta}</p>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+
                         <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 italic">
                           {evaluacion.mensaje}
                         </p>
 
-                        {esAdmin && evaluacion.estado === 'REVISION_MANUAL' && (
+                        {esAdmin &&
+                          evaluacion.estado === 'REVISION_MANUAL' &&
+                          !pagoVerificado && (
                           <button
                             type="button"
                             onClick={() => handleForzarValidacion(pago)}
@@ -1091,44 +1504,6 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
             <section>
               <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
                 <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-orange-50 dark:bg-orange-950/40 text-brand-orange dark:text-orange-400">
-                  <Package className="h-4 w-4" />
-                </span>
-                Detalle de Productos ({items.length})
-              </h3>
-
-              <ul className="divide-y divide-slate-100 dark:divide-slate-600 rounded-xl border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-800 px-5 shadow-sm dark:shadow-none">
-                {items.length > 0 ? (
-                  items.map((p, idx) => (
-                    <li
-                      key={idx}
-                      className="flex items-start justify-between gap-4 py-4"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold leading-snug text-slate-900 dark:text-slate-100">
-                          {p.descripcion}
-                        </p>
-                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                          Cant: {p.cantidad} · P. Unit:{' '}
-                          {formatPEN(p.precio_unitario)}
-                        </p>
-                      </div>
-                      <span className="shrink-0 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                        {formatPEN(p.total)}
-                      </span>
-                    </li>
-                  ))
-                ) : (
-                  <li className="flex items-center gap-2 py-4 text-sm italic text-slate-600 dark:text-slate-300">
-                    <Package className="h-4 w-4 shrink-0 text-slate-400 dark:text-slate-500" />
-                    <span>Productos no extraídos. Valida el comprobante físico.</span>
-                  </li>
-                )}
-              </ul>
-            </section>
-
-            <section>
-              <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-orange-50 dark:bg-orange-950/40 text-brand-orange dark:text-orange-400">
                   <CreditCard className="h-4 w-4" />
                 </span>
                 Pagos Asociados ({pagos.length})
@@ -1149,12 +1524,18 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
                 )}
                 {pagos.length > 0 ? (
                   pagos.map((p, idx) => {
-                    const medio = String(
-                      p.medio_pago || p.nombre_medio || ''
-                    ).toLowerCase();
-                    const esEfectivo = medio.includes('efectivo');
+                    const esEfectivo = esPagoEfectivo(p);
+                    const esVale = esPagoVale(p);
+                    const medioVisible = esVale
+                      ? 'Vale Virtual'
+                      : p.medio_pago || p.nombre_medio || 'Efectivo';
                     const evidenciaClientePago = buscarEvidenciaDePago(p, 'CLIENTE');
                     const evidenciaClientePagoUrl = getEvidenciaUrl(evidenciaClientePago);
+                    const datosOcrCliente = obtenerDatosOCR(evidenciaClientePago);
+                    const depositoOCR = obtenerDepositoOCR(datosOcrCliente, idx);
+                    const referenciaCliente = depositoOCR
+                      ? obtenerReferenciaOCR(depositoOCR) || p.referencia
+                      : p.referencia || obtenerReferenciaOCR(datosOcrCliente);
                     const puedeVerCliente = !esEfectivo && evidenciaClientePagoUrl;
                     const estadoPago = String(p.estado || 'REGISTRADO').toUpperCase();
                     const pagoVerificado = ['VERIFICADO', 'VERIFICADA', 'COMPLETADO'].includes(estadoPago);
@@ -1169,12 +1550,17 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0 flex-1">
                               <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                                {p.medio_pago || p.nombre_medio || 'Efectivo'}
+                                {medioVisible}
                               </p>
+                              {esVale && (
+                                <span className="mt-1 inline-flex rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-bold text-violet-800 dark:bg-violet-950/50 dark:text-violet-300">
+                                  VALE
+                                </span>
+                              )}
 
-                              {p.referencia && p.referencia !== 'None' && (
+                              {referenciaCliente && referenciaCliente !== 'None' && (
                                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                                  Ref: {p.referencia}
+                                  Ref: {referenciaCliente}
                                 </p>
                               )}
                             </div>
@@ -1250,7 +1636,7 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
           </div>
         </div>
 
-        <footer className="border-t border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-6 py-4 sm:px-8">
+        <footer className="shrink-0 border-t border-slate-200 bg-white px-4 py-3 dark:border-slate-700 dark:bg-slate-800 sm:px-8 sm:py-4">
           <button
             type="button"
             onClick={onClose}
@@ -1261,10 +1647,379 @@ export function OperacionDetailDrawerPremium({ op, onClose, onEvidenciaSubida })
         </footer>
       </aside>
 
+      {modalEdicionAbierto && (
+        <div
+          className="fixed inset-0 z-[70] flex items-start justify-center overflow-y-auto bg-slate-950/60 p-2 backdrop-blur-sm sm:items-center sm:p-6"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !guardandoRegistro) {
+              setModalEdicionAbierto(false);
+            }
+          }}
+        >
+          <form
+            onSubmit={guardarEdicionRegistro}
+            className="my-auto max-h-[90vh] max-h-[90dvh] w-[95%] max-w-xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl dark:border-slate-700 dark:bg-slate-800 sm:p-7"
+          >
+            <div className="mb-5 flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100 sm:text-xl">
+                  Editar registro de operación
+                </h2>
+                <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                  Los cambios actualizan el comprobante y el pago existente.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalEdicionAbierto(false)}
+                disabled={guardandoRegistro}
+                className="inline-flex h-11 w-11 items-center justify-center rounded-lg p-2 text-slate-500 hover:bg-slate-100 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-700"
+                aria-label="Cerrar edición"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {errorEdicionRegistro && (
+              <p role="alert" className="mb-4 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-300">
+                {errorEdicionRegistro}
+              </p>
+            )}
+
+            <div className="space-y-4">
+              <label className="block">
+                <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Monto del comprobante (S/)
+                </span>
+                <input
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  required
+                  value={formularioEdicionRegistro.monto_comprobante}
+                  onChange={(event) => setFormularioEdicionRegistro((actual) => ({
+                    ...actual,
+                    monto_comprobante: event.target.value,
+                  }))}
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+
+              <label className="block">
+                <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Pago que se corrige
+                </span>
+                <select
+                  required
+                  value={formularioEdicionRegistro.id_pago}
+                  onChange={(event) => cambiarPagoEdicion(event.target.value)}
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                >
+                  {pagosEdicion.filter((pago) => String(pago.estado || '').toUpperCase() !== 'ANULADO')
+                    .map((pago) => (
+                      <option key={pago.id_pago} value={pago.id_pago}>
+                        {(pago.medio_pago || pago.nombre_medio || 'Pago')} · {formatPEN(pago.monto)}
+                      </option>
+                    ))}
+                </select>
+              </label>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <label className="block">
+                  <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                    Monto del pago (S/)
+                  </span>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    required
+                    value={formularioEdicionRegistro.monto_pago}
+                    onChange={(event) => setFormularioEdicionRegistro((actual) => ({
+                      ...actual,
+                      monto_pago: event.target.value,
+                    }))}
+                    className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                    Medio de pago
+                  </span>
+                  <select
+                    required
+                    value={formularioEdicionRegistro.id_medio_pago}
+                    onChange={(event) => setFormularioEdicionRegistro((actual) => ({
+                      ...actual,
+                      id_medio_pago: event.target.value,
+                    }))}
+                    className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">Selecciona un medio</option>
+                    {mediosPagoDisponibles.filter((medio) => medio.estado !== false)
+                      .map((medio) => (
+                        <option key={medio.id_medio_pago} value={medio.id_medio_pago}>
+                          {medio.nombre}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              </div>
+              <label className="block">
+                <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Referencia bancaria
+                </span>
+                <input
+                  type="text"
+                  maxLength={100}
+                  value={formularioEdicionRegistro.referencia_bancaria}
+                  onChange={(event) => setFormularioEdicionRegistro((actual) => ({
+                    ...actual,
+                    referencia_bancaria: event.target.value,
+                  }))}
+                  placeholder="Número de operación o referencia"
+                  disabled={mediosPagoDisponibles.find(
+                    (medio) => String(medio.id_medio_pago) === String(formularioEdicionRegistro.id_medio_pago)
+                  )?.es_efectivo === true}
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Observación
+                </span>
+                <textarea
+                  maxLength={500}
+                  rows={3}
+                  value={formularioEdicionRegistro.observacion}
+                  onChange={(event) => setFormularioEdicionRegistro((actual) => ({
+                    ...actual,
+                    observacion: event.target.value,
+                  }))}
+                  placeholder="Observación del pago (opcional)"
+                  className="w-full resize-y rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+              <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                El total de los pagos activos no puede superar el monto del comprobante. Si cambias la referencia de un pago virtual, quedará pendiente de nueva conciliación.
+              </p>
+            </div>
+
+            <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                onClick={() => setModalEdicionAbierto(false)}
+                disabled={guardandoRegistro}
+                className="min-h-11 rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={guardandoRegistro || pagos.length === 0}
+                className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-brand-orange px-4 py-2 text-sm font-bold text-white hover:bg-orange-600 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {guardandoRegistro
+                  ? <LoaderCircle className="h-4 w-4 animate-spin" />
+                  : <Save className="h-4 w-4" />}
+                Guardar cambios
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {modalComprobanteAbierto && (
+        <div
+          className="fixed inset-0 z-[80] flex items-start justify-center overflow-y-auto bg-slate-950/60 p-2 backdrop-blur-sm sm:items-center sm:p-6"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !guardandoComprobante) {
+              setModalComprobanteAbierto(false);
+            }
+          }}
+        >
+          <form
+            onSubmit={guardarEdicionComprobante}
+            className="my-auto max-h-[90vh] max-h-[90dvh] w-[95%] max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl dark:border-slate-700 dark:bg-slate-800 sm:p-7"
+          >
+            <div className="mb-5 flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100 sm:text-xl">
+                  Editar comprobante
+                </h2>
+                <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                  Corrige los datos del documento cuando el OCR no los haya reconocido correctamente.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalComprobanteAbierto(false)}
+                disabled={guardandoComprobante}
+                className="inline-flex h-11 w-11 items-center justify-center rounded-lg p-2 text-slate-500 hover:bg-slate-100 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-700"
+                aria-label="Cerrar edición de comprobante"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {errorEdicionComprobante && (
+              <p role="alert" className="mb-4 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-300">
+                {errorEdicionComprobante}
+              </p>
+            )}
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <label className="block">
+                <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Tipo de comprobante
+                </span>
+                <select
+                  required
+                  value={formularioComprobante.tipo_comprobante}
+                  onChange={(event) => setFormularioComprobante((actual) => ({
+                    ...actual,
+                    tipo_comprobante: event.target.value,
+                  }))}
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                >
+                  {!['BOLETA', 'FACTURA'].includes(formularioComprobante.tipo_comprobante) && (
+                    <option value={formularioComprobante.tipo_comprobante}>
+                      {formularioComprobante.tipo_comprobante || 'Selecciona un tipo'}
+                    </option>
+                  )}
+                  <option value="BOLETA">Boleta</option>
+                  <option value="FACTURA">Factura</option>
+                </select>
+              </label>
+
+              <label className="block">
+                <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Serie
+                </span>
+                <input
+                  type="text"
+                  required
+                  maxLength={10}
+                  value={formularioComprobante.serie}
+                  onChange={(event) => setFormularioComprobante((actual) => ({
+                    ...actual,
+                    serie: event.target.value,
+                  }))}
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+
+              <label className="block">
+                <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Número
+                </span>
+                <input
+                  type="text"
+                  required
+                  maxLength={20}
+                  value={formularioComprobante.numero}
+                  onChange={(event) => setFormularioComprobante((actual) => ({
+                    ...actual,
+                    numero: event.target.value,
+                  }))}
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+
+              <label className="block">
+                <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Fecha
+                </span>
+                <input
+                  type="date"
+                  required
+                  value={formularioComprobante.fecha}
+                  onChange={(event) => setFormularioComprobante((actual) => ({
+                    ...actual,
+                    fecha: event.target.value,
+                  }))}
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+
+              <label className="block">
+                <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Hora
+                </span>
+                <input
+                  type="time"
+                  step="1"
+                  lang="es-ES"
+                  value={formularioComprobante.hora}
+                  onChange={(event) => setFormularioComprobante((actual) => ({
+                    ...actual,
+                    hora: event.target.value,
+                  }))}
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+
+              <label className="block">
+                <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Vendedor
+                </span>
+                <input
+                  type="text"
+                  maxLength={100}
+                  value={formularioComprobante.vendedor}
+                  onChange={(event) => setFormularioComprobante((actual) => ({
+                    ...actual,
+                    vendedor: event.target.value,
+                  }))}
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+
+              <label className="block sm:col-span-2">
+                <span className="mb-1.5 block text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Cliente
+                </span>
+                <input
+                  type="text"
+                  maxLength={255}
+                  value={formularioComprobante.cliente}
+                  onChange={(event) => setFormularioComprobante((actual) => ({
+                    ...actual,
+                    cliente: event.target.value,
+                  }))}
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-900 outline-none focus:ring-2 focus:ring-brand-orange dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+            </div>
+
+            <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                onClick={() => setModalComprobanteAbierto(false)}
+                disabled={guardandoComprobante}
+                className="min-h-11 rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={guardandoComprobante}
+                className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-brand-orange px-4 py-2 text-sm font-bold text-white hover:bg-orange-600 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {guardandoComprobante
+                  ? <LoaderCircle className="h-4 w-4 animate-spin" />
+                  : <Save className="h-4 w-4" />}
+                Guardar comprobante
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* VISOR SPLIT-SCREEN RESPONSIVE */}
       {isImageOpen && selectedImageUrl && (
         <div
-          className="fixed inset-y-0 left-0 z-[60] flex w-full select-none flex-col items-center justify-center border-r border-slate-700 bg-slate-950/95 p-3 backdrop-blur-md animate-in fade-in duration-200 sm:p-6 lg:right-[500px] lg:w-auto"
+          className="fixed inset-y-0 left-0 z-[60] flex w-full select-none flex-col items-center justify-center border-r border-slate-700 bg-slate-950/95 p-3 backdrop-blur-md animate-in fade-in duration-200 sm:p-6 xl:right-[500px] xl:w-auto"
           onClick={(e) => e.stopPropagation()}
         >
           {visorEsPreview && (
